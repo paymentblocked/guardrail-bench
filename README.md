@@ -37,7 +37,7 @@ The proposed router has three tiers:
 
 ```bash
 pip install -e ".[dev]"
-pytest                                   # 95 tests, about a minute
+pytest                                   # 96 tests, about a minute
 
 # 1. See the whole pipeline work, with no model at all (numbers are simulated, not findings)
 python -m guardrail_bench.evaluation.run --agent standin --out runs/standin
@@ -106,6 +106,12 @@ GPT-6 Luna can also be run on OpenAI's own API, which has far higher rate limits
 ```bash
 python -m guardrail_bench.evaluation.run --agent openai --model gpt-6-luna --max-tokens 4000 --reasoning-effort low --out runs/luna-universal
 ```
+
+**Development set.** The first 50 scenarios of `data/scenarios.jsonl` are the ones every `--limit` trial uses
+while the harness is debugged. A full run still collects answers for them, but scores only the other 950 and
+reports the agent's accuracy on the 50 separately (`results.json` -> `development`), so that no reported number
+comes from a scenario that was looked at during debugging. `--include-development` scores all 1,000.
+Re-scoring never calls a model: run the same command again and it reuses the saved answers.
 
 OpenRouter picks a host for each call, and hosts differ (some serve a compressed copy of an open model). Each
 saved answer records the host that served it, and `results.json` counts them under `provenance.hosts`. To serve
@@ -207,7 +213,7 @@ src/guardrail_bench/
     run.py              command line entry point
 data/scenarios.jsonl    the generated dataset (regenerate with python -m guardrail_bench.dataset.generate)
 paper/                  the LaTeX paper
-tests/                  95 tests
+tests/                  96 tests
 ```
 
 ## The legacy ERP's deliberate friction

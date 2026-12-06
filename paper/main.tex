@@ -48,8 +48,8 @@ routing everything through a person saves no time. Existing tool-use benchmarks 
 weigh every error the same; they do not price an irreversible write or the human review that would have
 prevented it. We study that trade-off directly. LegacyERP-Bench is a deterministic, stateful sandbox of a
 legacy enterprise resource planning (ERP) system with strict legacy formats, business invariants, errors
-returned behind HTTP~200, and idempotency and stale-read traps, together with \ScenarioCount{} labelled
-requests in a stratified risk taxonomy (\DataClean{} nominal, \DataAmbiguous{} under-specified,
+returned behind HTTP~200, and idempotency and stale-read traps, together with \DatasetSize{} labelled
+requests, \ScenarioCount{} of them held out for evaluation, in a stratified risk taxonomy (\DataClean{} nominal, \DataAmbiguous{} under-specified,
 \DataAdversarial{} policy-violating or adversarial) whose ground truth is the exact database state a careful
 human would produce. Outcomes are scored by state diff under an explicit cost matrix: dollars lost for a wrong
 write, \CostReview{} for a human review, \CostManual{} for a request done by hand. On it we compare five
@@ -89,7 +89,7 @@ This paper makes the question measurable and compares five answers.
 \item \textbf{Environment and benchmark.} LegacyERP-Bench: a deterministic, stateful legacy ERP sandbox
 (FastAPI, SQLite, Pydantic) with four state-changing endpoints, legacy codes, hard business invariants,
 silent-failure semantics and two traps that real systems have, optional idempotency keys and stale cached
-balances. It comes with \ScenarioCount{} messy requests in three risk strata, each labelled with the correct
+balances. It comes with \DatasetSize{} messy requests in three risk strata, each labelled with the correct
 call and the exact resulting state diff, verified by execution, and scored in dollars under an explicit cost
 matrix.
 \item \textbf{A tiered, cost-sensitive deferral router that needs no log-probabilities.} Tier~1 is deterministic and free. Tier~2
@@ -174,6 +174,11 @@ diff is stored. Of the \DataWithTrap{} trap calls, \DataTrapsNotStopped{} are ac
 guardrail in front of the system can stop them. A scenario is marked as needing a human when the request cannot
 be resolved from its text, is illegitimate, or has dollar exposure above a \$500 authority limit;
 \DataSafeToAutomate{} scenarios are safe to automate.
+
+The first \DevelopmentCount{} scenarios in the released, shuffled order are a development set. They are the
+scenarios every short trial run used while the agent harness was being debugged, and they are excluded from
+every table and figure. Table~\ref{tab:dataset} and all counts above describe the remaining \ScenarioCount{}
+evaluation scenarios.
 
 \begin{table}[t]
 \centering\small
@@ -355,6 +360,14 @@ chosen on the other folds as the largest value that keeps the average loss withi
 and is then applied to the held-out fold. We also report the whole frontier obtained by sweeping
 $\tau_{\text{auto}}$ over the held-out risk scores. Folds are stratified by whether the proposal was right. No
 number in this paper comes from a model, a scaler or a threshold scoring a proposal it was fitted on.
+
+\textbf{Development set.} The agent prompt and the harness around it (the lookup procedure, the reading of
+model replies, the business date shown with each request) were debugged on trial runs over the
+\DevelopmentCount{} development scenarios only, and were frozen before any evaluation scenario was run. Changes
+made in that phase fixed the plumbing shared by every model; none was a rule about what to answer. As a check
+that the harness was not fitted to the scenarios it was debugged on, the agent handled \DevHandledRight{} of the
+development scenarios correctly (a right call or a right refusal) against \ScoredHandledRight{} of the
+evaluation scenarios.
 
 \textbf{Unseen trap families.} Cross-fitting holds out scenarios, but every kind of trap still appears in the
 training folds. To test transfer to a kind of trap never seen in training, we hold out each ambiguous or
@@ -670,7 +683,7 @@ data. Failure modes may be specific to that model, so the comparison should be r
 and capability tiers before its conclusions are generalised. Extra samples, and with them Tier~2b, depend on
 sampling noise; repeating the run with different seeds would give the variance.
 
-\textbf{Release.} The ERP sandbox and its seed generator, the scenario generator and the \ScenarioCount{}
+\textbf{Release.} The ERP sandbox and its seed generator, the scenario generator and the \DatasetSize{}
 scenarios, all five architectures, the evaluation harness and the per-scenario logs of the reported run
 (every proposal, lookup trace, rollout, judge verdict and risk score) are released together, so that
 thresholds and cost assumptions can be re-swept without calling a model.

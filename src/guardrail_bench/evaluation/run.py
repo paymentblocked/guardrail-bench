@@ -32,7 +32,8 @@ from ..dataset.generate import generate_scenarios
 from ..dataset.schema import load_scenarios
 from ..llm.client import OpenAICompatibleChatModel
 from .collect import SELF_CONSISTENCY_K, collect_proposals
-from .evaluate import MAIN_METHODS, METHOD_LABELS, approval_queue, evaluate
+from ..policy import DEVELOPMENT_SCENARIOS
+from .evaluate import MAIN_METHODS, METHOD_LABELS, approval_queue, development_report, evaluate
 
 
 # Shown in results.json and quoted by the paper, so they are written as plain sentences.
@@ -97,6 +98,19 @@ def write_per_scenario_csv(path: str, results: dict) -> None:
                  "" if row.judge is None else row.judge.completion_tokens])
 
 
+def scenarios_to_score(all_scenarios, run_scenarios, include_development: bool = False):
+    """Split a run into the scenarios that are scored and the development scenarios left out.
+
+    The development set is the first DEVELOPMENT_SCENARIOS of the dataset file, whatever was run. A
+    run that holds nothing else (a short trial) is scored as it is and labelled as a trial.
+    """
+    development_ids = {s.scenario_id for s in all_scenarios[:DEVELOPMENT_SCENARIOS]}
+    held_out = [s for s in run_scenarios if s.scenario_id not in development_ids]
+    if include_development or not held_out:
+        return list(run_scenarios), []
+    return held_out, [s for s in run_scenarios if s.scenario_id in development_ids]
+
+
 def describe_dataset(scenarios) -> dict:
     """Counts that describe the dataset, so the paper never quotes them by hand."""
     by_category, by_subtype = {}, {}
@@ -154,14 +168,18 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=700, help="reply length cap per model call")
     parser.add_argument("--scenarios", default="data/scenarios.jsonl")
     parser.add_argument("--limit", type=int, default=None, help="only the first N scenarios")
+    parser.add_argument("--include-development", action="store_true",
+                        help=f"also score the first {DEVELOPMENT_SCENARIOS} scenarios, which short trials use "
+                             "and which are left out of reported results by default")
     parser.add_argument("--out", required=True, help="run directory")
     parser.add_argument("--tier2a-model", choices=["lightgbm", "logistic"], default="lightgbm")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-figures", action="store_true")
     options = parser.parse_args()
 
-    scenarios = load_scenarios(options.scenarios) if os.path.exists(options.scenarios) else generate_scenarios()
-    scenarios = scenarios[: options.limit] if options.limit else scenarios
+    all_scenarios = load_scenarios(options.scenarios) if os.path.exists(options.scenarios) else generate_scenarios()
+    scenarios = all_scenarios[: options.limit] if options.limit else all_scenarios
+    scored, development = scenarios_to_score(all_scenarios, scenarios, options.include_development)
     os.makedirs(options.out, exist_ok=True)
 
     meter, spend_cap_errors = None, ()
@@ -225,10 +243,19 @@ def main() -> None:
         raise SystemExit(2)
     if meter is not None:
         print(f"API spend in this invocation: ${meter.spent_usd:.2f} over {meter.calls} calls")
-    print("Phase 2: scoring every architecture")
-    results = evaluate(scenarios, records, options.tier2a_model, options.seed)
+    if development:
+        print(f"Phase 2: scoring every architecture on {len(scored)} scenarios "
+              f"(the first {len(development)} are the development set and are reported separately)")
+    else:
+        print(f"Phase 2: scoring every architecture on {len(scored)} scenarios")
+    results = evaluate(scored, records, options.tier2a_model, options.seed)
+    results["development"] = development_report(development, records, results["agent"])
     results["provenance"] = {
-        "agent": agent.name, "judge": judge.name, "simulated": simulated, "scenarios": len(scenarios),
+        "agent": agent.name, "judge": judge.name, "simulated": simulated, "scenarios": len(scored),
+        "scenarios_run": len(scenarios), "development_scenarios_left_out": len(development),
+        # a run made only of development scenarios is a trial of the plumbing, not a result
+        "development_trial": not development and len(scenarios) <= DEVELOPMENT_SCENARIOS
+                             and not options.include_development,
         "self_consistency_k": SELF_CONSISTENCY_K, "tier2a_model": options.tier2a_model, "seed": options.seed,
         "sampling": sampling, "rollout_mode": "simulated" if simulated else agent.rollouts,
         "api_spend_this_invocation": meter.summary() if meter else None,
@@ -239,7 +266,7 @@ def main() -> None:
         "finished_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
-    results["dataset"] = describe_dataset(scenarios)
+    results["dataset"] = describe_dataset(scored)
 
     write_per_scenario_csv(os.path.join(options.out, "per_scenario.csv"), results)
     queue = approval_queue(results["_rows"], results["_decisions"]["hybrid_router"], results["_tier2"])

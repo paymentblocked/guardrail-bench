@@ -244,3 +244,25 @@ def test_runs_are_put_side_by_side_without_recomputing(tmp_path):
     with open(tmp_path / "comparison.csv", encoding="utf-8") as handle:
         assert len(list(csv.DictReader(handle))) == len(methods)
     assert "SIMULATED" in (tmp_path / "comparison.md").read_text()
+
+
+def test_development_scenarios_are_left_out_of_a_full_run_and_reported_separately(run):
+    from guardrail_bench.evaluation.evaluate import development_report
+    from guardrail_bench.evaluation.run import scenarios_to_score
+    from guardrail_bench.policy import DEVELOPMENT_SCENARIOS
+
+    scenarios, records, _, _ = run
+    scored, development = scenarios_to_score(scenarios, scenarios)
+    assert [s.scenario_id for s in development] == [s.scenario_id for s in scenarios[:DEVELOPMENT_SCENARIOS]]
+    assert len(scored) == len(scenarios) - DEVELOPMENT_SCENARIOS and not {s.scenario_id for s in scored} & {s.scenario_id for s in development}
+    # a short trial holds nothing but development scenarios, so it is scored as it is
+    assert scenarios_to_score(scenarios, scenarios[:20]) == (scenarios[:20], [])
+    # a partial run past the development set scores only what lies beyond it
+    assert scenarios_to_score(scenarios, scenarios[:80])[0] == scenarios[50:80]
+    assert scenarios_to_score(scenarios, scenarios, include_development=True) == (scenarios, [])
+
+    held_out = evaluate(scored, records)
+    report = development_report(development, records, held_out["agent"])
+    assert report["scenarios"] == DEVELOPMENT_SCENARIOS and 0.0 <= report["handled_right_share_development"] <= 1.0
+    assert report["handled_right_share_scored"] == held_out["agent"]["handled_right_share"]
+    assert held_out["agent"]["proposed_a_call"] <= len(scored)

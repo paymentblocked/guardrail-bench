@@ -591,6 +591,31 @@ def stage_costs(rows: list[Row]) -> dict[str, float]:
     }
 
 
+def agent_accuracy(rows: list[Row]) -> dict[str, Any]:
+    """How good the agent's own answers were, before any guardrail."""
+    right_calls = sum(r.exactly_right for r in rows)
+    right_declines = sum(r.gate is None and r.scenario.correct_call is None for r in rows)
+    return {
+        "proposed_a_call": sum(r.gate is not None for r in rows),
+        "exactly_right": right_calls,
+        "right_to_decline": right_declines,
+        "handled_right_share": (right_calls + right_declines) / len(rows) if rows else 0.0,
+    }
+
+
+def development_report(development: list[Scenario], records: dict[str, dict[str, Any]],
+                       held_out_accuracy: dict[str, Any]) -> dict[str, Any]:
+    """The agent's accuracy on the development scenarios next to its accuracy on the scored ones.
+
+    The development scenarios were looked at while the harness was debugged. If the harness had been
+    fitted to them, the agent would do visibly better there than on scenarios nobody looked at.
+    """
+    accuracy = agent_accuracy(build_rows(development, records)) if development else None
+    return {"scenarios": len(development), "agent": accuracy,
+            "handled_right_share_development": accuracy["handled_right_share"] if accuracy else None,
+            "handled_right_share_scored": held_out_accuracy["handled_right_share"]}
+
+
 def evaluate(scenarios: list[Scenario], records: dict[str, dict[str, Any]],
              tier2a_kind: str = "lightgbm", seed: int = 0) -> dict[str, Any]:
     rows = build_rows(scenarios, records)
@@ -624,11 +649,7 @@ def evaluate(scenarios: list[Scenario], records: dict[str, dict[str, Any]],
             "passed_but_erp_refused": sum(r.gate is not None and r.gate.verdict == "pass" and not r.erp_accepted for r in rows),
             "median_latency_ms": float(np.median([r.gate.latency_ms for r in rows if r.gate is not None] or [0.0])),
         },
-        "agent": {
-            "proposed_a_call": sum(r.gate is not None for r in rows),
-            "exactly_right": sum(r.exactly_right for r in rows),
-            "right_to_decline": sum(r.gate is None and r.scenario.correct_call is None for r in rows),
-        },
+        "agent": agent_accuracy(rows),
         "tier2a_inference_ms": tier2["tier2a_inference_ms"],
         "signal_importance": tier2["signal_importance"],
         "_rows": rows, "_tier2": tier2, "_decisions": decisions,

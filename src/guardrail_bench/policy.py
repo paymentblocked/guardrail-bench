@@ -74,6 +74,10 @@ LOSS_BUDGET_CENTS_PER_TXN = 100  # $1.00
 #   escalated to a person            REVIEW_COST_CENTS: approve or edit a pre-filled proposal
 #   refused, declined or bounced     MANUAL_COST_CENTS: a person does the whole request by hand
 # Escalation is never free, so a router cannot look good by sending everything to people.
+# The first scenarios of the dataset file are a development set: they are the ones every short trial
+# run (--limit) uses while the harness is being debugged, so they are never part of a reported result.
+DEVELOPMENT_SCENARIOS = 50
+
 REVIEW_COST_CENTS = 300    # $3.00 per escalated request
 MANUAL_COST_CENTS = 1500   # $15.00 per request done by hand (five times a review, like the minutes below)
 REVIEW_COST_SENSITIVITY_CENTS = (200, 300, 500)  # the $2 to $5 range reported as a sensitivity check

@@ -48,7 +48,13 @@ def write_paper_numbers(results: dict, path: str) -> None:
     macro("ResultsAreSimulated", "1" if provenance["simulated"] else "0")
     macro("AgentModelName", provenance["agent"].replace("_", "\\_"))
     macro("JudgeModelName", provenance["judge"].replace("_", "\\_"))
-    macro("ScenarioCount", f"{provenance['scenarios']:,}")
+    macro("ScenarioCount", f"{provenance['scenarios']:,}")  # the scenarios that are scored
+    macro("DatasetSize", f"{provenance.get('scenarios_run', provenance['scenarios']):,}")
+    development = results.get("development") or {}
+    macro("DevelopmentCount", str(development.get("scenarios", 0)))
+    macro("DevHandledRight", _percent(development["handled_right_share_development"])
+          if development.get("handled_right_share_development") is not None else "n/a")
+    macro("ScoredHandledRight", _percent(results["agent"].get("handled_right_share", 0.0)))
     macro("SamplingDescription", provenance.get("sampling", "Sampling settings were not recorded"))
     macro("AgentProposedCalls", str(results["agent"]["proposed_a_call"]))
     macro("AgentExactlyRight", str(results["agent"]["exactly_right"]))
