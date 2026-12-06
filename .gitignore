@@ -1,0 +1,11 @@
+__pycache__/
+*.sqlite3
+*.egg-info/
+.pytest_cache/
+.venv/
+runs/
+paper/generated/
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/main.pdf
