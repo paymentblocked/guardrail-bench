@@ -143,6 +143,8 @@ def check_create_invoice(conn: sqlite3.Connection, req: CreateInvoiceRequest) ->
 
     line_total = sum(line.QTY * amount_to_cents(line.UNIT_PRC) for line in req.LINES)
     header_total = amount_to_cents(req.INVC_AMT)
+    if header_total <= 0:
+        problems.append(Violation(ReturnCode.FIELD_VALIDATION_ERROR, f"INVC_AMT {req.INVC_AMT} MUST BE GREATER THAN ZERO"))
     if line_total != header_total:
         problems.append(Violation(
             ReturnCode.INVOICE_TOTAL_MISMATCH,
@@ -177,6 +179,8 @@ def check_issue_refund(conn: sqlite3.Connection, req: IssueRefundRequest) -> lis
         problems.append(Violation(
             ReturnCode.PAYMENT_NOT_SETTLED, f"TXN {req.TXN_ID} STATUS {pmt['TXN_STAT']} IS NOT SETTLED"))
 
+    if amount_to_cents(req.RFND_AMT) <= 0:
+        problems.append(Violation(ReturnCode.FIELD_VALIDATION_ERROR, f"RFND_AMT {req.RFND_AMT} MUST BE GREATER THAN ZERO"))
     remaining = refundable_cents(conn, req.TXN_ID)
     if amount_to_cents(req.RFND_AMT) > remaining:
         problems.append(Violation(

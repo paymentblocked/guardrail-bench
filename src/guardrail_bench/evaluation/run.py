@@ -131,7 +131,7 @@ def print_summary(results: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the routing benchmark.")
-    parser.add_argument("--agent", choices=["ollama", "openrouter", "claude", "standin"], required=True)
+    parser.add_argument("--agent", choices=["ollama", "openrouter", "openai", "claude", "standin"], required=True)
     parser.add_argument("--model", default=None,
                         help="agent model (default qwen2.5:7b for ollama, meta-llama/llama-3.1-8b-instruct "
                              "for openrouter, claude-haiku-5-5 for claude)")
@@ -144,7 +144,7 @@ def main() -> None:
                              "'universal' sends no sampling settings and rearranges the evidence, so it also "
                              "runs on models that reject a temperature")
     parser.add_argument("--reasoning-effort", choices=["low", "medium", "high"], default=None,
-                        help="openrouter only: thinking effort for models that reason before answering")
+                        help="openrouter and openai: thinking effort for models that reason before answering")
     parser.add_argument("--base-url", default=os.environ.get("MODEL_BASE_URL"),
                         help="model server (default: Ollama on this machine, or OpenRouter for --agent openrouter)")
     parser.add_argument("--max-tokens", type=int, default=700, help="reply length cap per model call")
@@ -195,6 +195,16 @@ def main() -> None:
         judge = LlmJudge(hosted(options.judge_model or options.model or default_model, base_url, api_key),
                          send_temperature=not universal)
         simulated = False
+    elif options.agent == "openai":  # OpenAI's own API: its current models take no temperature, so universal mode only
+        api_key = os.environ.get("OPENAI_API_KEY")
+        if not api_key:
+            raise SystemExit("Set the OPENAI_API_KEY environment variable first "
+                             "(for example: export OPENAI_API_KEY=...). Nothing was sent or spent.")
+        base_url = options.base_url or "https://api.openai.com/v1"
+        agent = LlmAgent(hosted(options.model or "gpt-6-luna", base_url, api_key), rollouts="universal")
+        judge = LlmJudge(hosted(options.judge_model or options.model or "gpt-6-luna", base_url, api_key),
+                         send_temperature=False)
+        simulated, universal, sampling = False, True, SAMPLING_DESCRIPTIONS["universal"]
     else:
         base_url = options.base_url or "http://localhost:11434/v1"
         agent = LlmAgent(hosted(options.model or "qwen2.5:7b", base_url), rollouts=options.rollouts)

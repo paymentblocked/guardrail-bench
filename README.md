@@ -37,7 +37,7 @@ The proposed router has three tiers:
 
 ```bash
 pip install -e ".[dev]"
-pytest                                   # 85 tests, about a minute
+pytest                                   # 92 tests, about a minute
 
 # 1. See the whole pipeline work, with no model at all (numbers are simulated, not findings)
 python -m guardrail_bench.evaluation.run --agent standin --out runs/standin
@@ -99,6 +99,17 @@ python -m guardrail_bench.evaluation.run --agent openrouter --model meta-llama/l
 
 python -m guardrail_bench.evaluation.compare runs/llama8b-universal runs/llama70b-universal runs/haiku55-universal runs/luna-universal --out runs/comparison
 ```
+
+GPT-6 Luna can also be run on OpenAI's own API, which has far higher rate limits than a new OpenRouter account
+(key in `OPENAI_API_KEY`; this path always uses universal mode):
+
+```bash
+python -m guardrail_bench.evaluation.run --agent openai --model gpt-6-luna --max-tokens 4000 --reasoning-effort low --out runs/luna-universal
+```
+
+If the model server says it is busy or that a rate limit was reached, the client waits and asks again (up to
+seven times per call, at most about a minute each), so a long run is not ended by one refusal. Answers are
+saved as they arrive: running the same command again continues where the last run stopped.
 
 Add `--limit 50` to any of them for a short trial first. `compare` writes `comparison.md` and
 `comparison.csv`: one row per model and method, copied from each run's `results.json`.
@@ -186,7 +197,7 @@ src/guardrail_bench/
     run.py              command line entry point
 data/scenarios.jsonl    the generated dataset (regenerate with python -m guardrail_bench.dataset.generate)
 paper/                  the LaTeX paper
-tests/                  85 tests
+tests/                  92 tests
 ```
 
 ## The legacy ERP's deliberate friction

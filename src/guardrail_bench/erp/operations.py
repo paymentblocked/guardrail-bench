@@ -96,16 +96,21 @@ def _run_guarded(
     check: Callable[[sqlite3.Connection, BaseModel], list[Violation]],
     apply: Callable[[sqlite3.Connection, BaseModel], LegacyResponse],
 ) -> LegacyResponse:
-    with write_transaction(conn):
-        replay = _replay_if_seen(conn, endpoint, req)
-        if replay is not None:
-            return replay
-        violations = check(conn, req)
-        if violations:
-            return _rejection(violations)
-        response = apply(conn, req)
-        _remember_success(conn, endpoint, req, response)
-        return response
+    try:
+        with write_transaction(conn):
+            replay = _replay_if_seen(conn, endpoint, req)
+            if replay is not None:
+                return replay
+            violations = check(conn, req)
+            if violations:
+                return _rejection(violations)
+            response = apply(conn, req)
+            _remember_success(conn, endpoint, req, response)
+            return response
+    except sqlite3.IntegrityError as refused:
+        # Last line of defence: a value the checks above let through but the tables themselves refuse.
+        # The write is rolled back and the caller gets an ordinary rejection, never a server crash.
+        return _rejection([Violation(ReturnCode.FIELD_VALIDATION_ERROR, f"RECORD REFUSED BY DATABASE: {refused}")])
 
 
 # ---- create_invoice ---------------------------------------------------------

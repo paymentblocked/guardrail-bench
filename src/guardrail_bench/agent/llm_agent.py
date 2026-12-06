@@ -104,10 +104,32 @@ Reply with exactly one JSON object and nothing else: \
 """
 
 
+NOT_JSON_FEEDBACK = ('That was not valid JSON. Reply with one JSON object and nothing else, with every name and every '
+                     'text value in double quotes, for example {"tool": "get_account", "args": {"acct_no": "<account no>"}}.')
+NEITHER_FEEDBACK = 'Reply with {"tool": "<lookup tool>", "args": {...}} or {"final": {...}}.'
+JSON_WORDS = ("true", "false", "null")
+
+
+def with_bare_words_quoted(text: str) -> str:
+    """Repair the punctuation of almost-JSON: {"acct_no": C10016, reason: "ok"} gets its missing quotes.
+
+    Some model hosts do not enforce JSON output, and models then drop quotes around names and
+    one-word values or leave a brace open. Only the punctuation is repaired, never a value.
+    """
+    text = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)', r'\1"\2"\3', text)                 # bare names
+    text = re.sub(r'(:\s*)([A-Za-z][A-Za-z0-9_.\-]*)(\s*[,}\]])',                                  # bare one-word values
+                  lambda m: m.group(0) if m.group(2) in JSON_WORDS else f'{m.group(1)}"{m.group(2)}"{m.group(3)}', text)
+    text = re.sub(r",(\s*[}\]])", r"\1", text)                                                     # trailing commas
+    return text + "}" * max(0, text.count("{") - text.count("}"))                                   # a brace left open
+
+
 def parse_json_object(text: str) -> dict[str, Any] | None:
-    """Pull the first JSON object out of a model reply, tolerating code fences."""
+    """Pull the first JSON object out of a model reply, tolerating code fences and missing quotes."""
     cleaned = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
-    for candidate in (cleaned, cleaned[cleaned.find("{"): cleaned.rfind("}") + 1]):
+    inner = cleaned[cleaned.find("{"): cleaned.rfind("}") + 1]
+    start = cleaned.find("{")
+    almost = with_bare_words_quoted(cleaned[start:]) if start >= 0 else ""
+    for candidate in (cleaned, inner, almost, almost[: almost.rfind("}") + 1]):  # strict readings first
         try:
             parsed = json.loads(candidate)
         except (json.JSONDecodeError, ValueError):
@@ -115,6 +137,11 @@ def parse_json_object(text: str) -> dict[str, Any] | None:
         if isinstance(parsed, dict):
             return parsed
     return None
+
+
+def unknown_tool_feedback(name: Any) -> str:
+    return (f'There is no lookup tool called "{name}". The lookup tools are: {", ".join(LOOKUP_TOOLS)}. '
+            'To propose the action itself, reply with {"final": {...}}.')
 
 
 LOOKUP_TOOLS = ("search_accounts", "get_account", "list_payments", "list_invoices", "get_item")
@@ -265,7 +292,8 @@ def _prompt_version() -> str:
     """Changes whenever the prompts or the lookup procedure change, so cached answers from an older agent are not reused."""
     import hashlib
 
-    text = AGENT_SYSTEM_PROMPT + EXTRACTION_INSTRUCTION + JUDGE_SYSTEM_PROMPT + f"{MAX_AGENT_TURNS}/{MAX_LOOKUP_REMINDERS}"
+    text = (AGENT_SYSTEM_PROMPT + EXTRACTION_INSTRUCTION + JUDGE_SYSTEM_PROMPT + NOT_JSON_FEEDBACK + NEITHER_FEEDBACK
+            + unknown_tool_feedback("") + f"{MAX_AGENT_TURNS}/{MAX_LOOKUP_REMINDERS}/lenient-json")
     return hashlib.sha256(text.encode()).hexdigest()[:8]
 
 
@@ -295,8 +323,11 @@ class LlmAgent:
         proposal = Proposal(action="decline", decline_reason="agent ran out of turns")
 
         def log_step(kind: str, reply, tool: str | None = None) -> None:
-            steps.append({"kind": kind, "tool": tool, "latency_ms": reply.latency_ms,
-                          "prompt_tokens": reply.prompt_tokens, "completion_tokens": reply.completion_tokens})
+            step = {"kind": kind, "tool": tool, "latency_ms": reply.latency_ms,
+                    "prompt_tokens": reply.prompt_tokens, "completion_tokens": reply.completion_tokens}
+            if kind == "unreadable":
+                step["text"] = reply.text[:300]  # kept so that a reply-shape problem can be diagnosed from the file
+            steps.append(step)
 
         for turn in range(MAX_AGENT_TURNS):
             if turn == MAX_AGENT_TURNS - 1:
@@ -313,7 +344,7 @@ class LlmAgent:
 
             if parsed is None:
                 log_step("unreadable", reply)
-                messages.append({"role": "user", "content": "That was not a JSON object. Reply with one JSON object."})
+                messages.append({"role": "user", "content": NOT_JSON_FEEDBACK})
                 continue
             if "tool" in parsed and str(parsed["tool"]) in LOOKUP_TOOLS:
                 log_step("lookup", reply, str(parsed["tool"]))
@@ -325,7 +356,8 @@ class LlmAgent:
             final = final_answer_in(parsed)
             if final is None:
                 log_step("unreadable", reply)
-                messages.append({"role": "user", "content": 'Reply with {"tool": ...} or {"final": ...}.'})
+                named = parsed.get("tool")
+                messages.append({"role": "user", "content": unknown_tool_feedback(named) if named else NEITHER_FEEDBACK})
                 continue
             proposal = proposal_from_final(final)
             missing = lookups_still_needed(proposal, lookups) if proposal.action == "call" else []
@@ -395,7 +427,10 @@ class LlmJudge:
             [{"role": "system", "content": JUDGE_SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
             temperature=0.0 if self.send_temperature else None, seed=0 if self.send_temperature else None)
         parsed = parse_json_object(reply.text) or {}
-        verdict = str(parsed.get("verdict", "")).strip().lower()
+        verdict = parsed.get("verdict", "")
+        if isinstance(verdict, list) and len(verdict) == 1:  # ["approve"] is read as "approve"
+            verdict = verdict[0]
+        verdict = str(verdict).strip().lower()
         return JudgeVerdict(
             approve=(verdict == "approve"),  # anything unclear counts as a rejection
             reason=str(parsed.get("reason", "") or ("unparseable judge reply" if not parsed else "")),

@@ -73,6 +73,8 @@ def collect_proposals(scenarios: list[Scenario], agent, judge, out_path: str,
             record = {
                 "scenario_id": scenario.scenario_id,
                 "request_fingerprint": fingerprint[scenario.scenario_id],
+                "model": getattr(agent, "name", ""),  # so an uploaded file says which model made it
+                "agent_version": version,
                 "proposal": proposal.model_dump(),
                 "samples": [s.model_dump() for s in samples],
                 "judge": verdict.model_dump() if verdict else None,

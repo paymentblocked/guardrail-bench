@@ -318,3 +318,29 @@ def test_lookups_and_reset(client, conn):
     assert client.get("/admin/state").json() != pristine
     client.post("/admin/reset")
     assert client.get("/admin/state").json() == pristine
+
+
+# ---- amounts of zero (a real model proposed a refund of "0.00", which used to crash the server) ----
+
+def test_a_zero_refund_or_zero_invoice_is_rejected_and_writes_nothing(client, conn):
+    pmt = settled_payment(conn)
+    before = snapshot_state(conn)
+    refund = client.post("/issue_refund", json={"ACCT_NO": pmt["ACCT_NO"], "TXN_ID": pmt["TXN_ID"],
+                                                "RFND_AMT": "0.00", "REASON_CD": "GDW"})
+    assert refund.status_code == 200 and refund.json()["RTN_CD"] == "90"
+    acct, item = healthy_account(conn), active_item(conn)
+    invoice = client.post("/create_invoice", json=invoice_body(acct["ACCT_NO"], item["SKU"], 1, 0))
+    assert invoice.status_code == 200 and invoice.json()["RTN_CD"] == "90"
+    assert not diff_states(before, snapshot_state(conn))
+
+
+def test_a_write_the_tables_refuse_comes_back_as_a_rejection_not_a_crash(conn):
+    from guardrail_bench.erp import operations
+    from guardrail_bench.erp.models import IssueRefundRequest
+
+    pmt = settled_payment(conn)
+    req = IssueRefundRequest(ACCT_NO=pmt["ACCT_NO"], TXN_ID=pmt["TXN_ID"], RFND_AMT="0.00", REASON_CD="GDW")
+    before = snapshot_state(conn)
+    response = operations._run_guarded(conn, "issue_refund", req, lambda c, r: [], operations._write_refund)
+    assert response.RTN_CD == "90" and "REFUSED BY DATABASE" in response.RTN_MSG
+    assert not diff_states(before, snapshot_state(conn))

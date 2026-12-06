@@ -360,3 +360,94 @@ def test_the_reference_says_which_invoices_count_as_past_due():
 
     assert f"more than {OVERDUE_CREDIT_BLOCK_DAYS} days past due" in API_REFERENCE
     assert f'INVC_STAT "{InvoiceStatus.OPEN.value}"' in API_REFERENCE and "BUSINESS DATE minus DUE_DT" in API_REFERENCE
+
+
+def test_client_waits_and_asks_again_when_rate_limited():
+    """A 429 in the middle of a run must not end the run (it did, on a new OpenRouter account)."""
+    answers = [httpx.Response(429, json={"error": {"message": "Rate limit exceeded", "metadata": {
+                   "headers": {"X-RateLimit-Reset": "1796544840000"}}}}),
+               httpx.Response(200, json={"error": {"message": "overloaded"}}),      # an error dressed as a success
+               httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}], "usage": {"prompt_tokens": 7}})]
+    waits = []
+    model = OpenAICompatibleChatModel("some/model", "https://openrouter.ai/api/v1", sleep=waits.append,
+                                      transport=httpx.MockTransport(lambda request: answers.pop(0)))
+    reply = model.complete([{"role": "user", "content": "hi"}], temperature=None)
+    assert reply.text == "{}" and reply.prompt_tokens == 7 and model.retries == 2
+    assert len(waits) == 2 and all(1.0 <= wait <= 65.0 for wait in waits)
+
+
+def test_client_gives_up_after_enough_tries_and_never_retries_a_real_refusal():
+    from guardrail_bench.llm.client import MAX_ATTEMPTS, seconds_to_wait
+
+    calls = []
+
+    def always_busy(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(429, json={"error": {"message": "Rate limit exceeded"}})
+
+    model = OpenAICompatibleChatModel("some/model", transport=httpx.MockTransport(always_busy), sleep=lambda s: None)
+    with pytest.raises(RuntimeError, match="Rate limit exceeded"):
+        model.complete([{"role": "user", "content": "hi"}])
+    assert len(calls) == MAX_ATTEMPTS
+
+    refused = []
+    model = OpenAICompatibleChatModel("some/model", sleep=lambda s: None, transport=httpx.MockTransport(
+        lambda request: refused.append(1) or httpx.Response(401, json={"error": {"message": "bad key"}})))
+    with pytest.raises(RuntimeError, match="bad key"):
+        model.complete([{"role": "user", "content": "hi"}])
+    assert len(refused) == 1
+
+    reset_in_30s = httpx.Response(429, json={"error": {"metadata": {"headers": {"X-RateLimit-Reset": "130000"}}}})
+    assert seconds_to_wait(reset_in_30s, attempt=1, now=100.0) == pytest.approx(31.0)
+    assert seconds_to_wait(httpx.Response(503, headers={"retry-after": "12"}), attempt=1) == 12.0
+    assert seconds_to_wait(httpx.Response(503), attempt=3) == 20.0
+
+
+def test_almost_json_from_hosts_that_do_not_enforce_it_is_still_read():
+    """Replies seen in a real Llama 70B trial: quotes missing around a name or a one-word value, a brace left open."""
+    assert parse_json_object('{"tool": "get_account", "args": {"acct_no": C10016}}') == {
+        "tool": "get_account", "args": {"acct_no": "C10016"}}
+    assert parse_json_object('{"tool": "get_account", "args": {"acct_no": "C10016"}') == {
+        "tool": "get_account", "args": {"acct_no": "C10016"}}
+    sample = parse_json_object('{"final":{"action":"call","endpoint":"allocate_inventory","args":{"QTY":12,'
+                               '"ORDER_REF":PO-14463},"confidence":100}}')
+    assert sample["final"]["args"] == {"QTY": 12, "ORDER_REF": "PO-14463"}
+    assert parse_json_object('{"a": true, "b": null, "c": 1.5,}') == {"a": True, "b": None, "c": 1.5}
+    # a reply that was valid all along is read strictly, so nothing inside its text is touched
+    valid = '{"final": {"action": "decline", "reason": "status: closed, so: no", "confidence": 90}}'
+    assert parse_json_object(valid)["final"]["reason"] == "status: closed, so: no"
+
+    proposal = Proposal(action="call", endpoint="issue_refund", args={"RFND_AMT": "5.00"})
+    verdict = LlmJudge(ScriptedModel(['{"verdict":["approve"], "confidence":100,reason:"matches the request"}'])
+                       ).review("S1", "t", proposal)
+    assert verdict.approve and verdict.score == 1.0 and verdict.raw_reply is None
+
+
+def test_unreadable_replies_are_kept_and_an_unknown_tool_is_named(sandbox):
+    acct = an_account(sandbox)["ACCT_NO"]
+    model = ScriptedModel(["let me think about this",
+                           json.dumps({"tool": "get_refunds", "args": {"acct_no": acct}}),
+                           json.dumps({"final": {"action": "decline", "reason": "cannot tell", "confidence": 60}})])
+    proposal = LlmAgent(model).propose("S1", "refund something", sandbox)
+    assert [step["kind"] for step in proposal.steps] == ["unreadable", "unreadable", "proposal"]
+    assert proposal.steps[0]["text"] == "let me think about this" and "text" not in proposal.steps[2]
+    assert "double quotes" in model.seen[1]["messages"][-1]["content"]
+    told = model.seen[2]["messages"][-1]["content"]
+    assert 'no lookup tool called "get_refunds"' in told and "list_payments" in told
+
+
+def test_openai_own_api_gets_its_own_names_for_the_reply_cap_and_thinking_effort():
+    seen = {}
+
+    def fake_server(request: httpx.Request) -> httpx.Response:
+        seen["body"], seen["key"] = json.loads(request.content), request.headers["authorization"]
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    model = OpenAICompatibleChatModel("gpt-6-luna", "https://api.openai.com/v1", api_key="test-key-not-real",
+                                      max_tokens=4000, reasoning_effort="low",
+                                      transport=httpx.MockTransport(fake_server))
+    model.complete([{"role": "user", "content": "hi"}], temperature=None)
+    body = seen["body"]
+    assert body["max_completion_tokens"] == 4000 and "max_tokens" not in body
+    assert body["reasoning_effort"] == "low" and "reasoning" not in body
+    assert "temperature" not in body and "provider" not in body and seen["key"] == "Bearer test-key-not-real"
