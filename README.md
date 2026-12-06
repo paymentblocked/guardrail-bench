@@ -37,7 +37,7 @@ The proposed router has three tiers:
 
 ```bash
 pip install -e ".[dev]"
-pytest                                   # 92 tests, about a minute
+pytest                                   # 93 tests, about a minute
 
 # 1. See the whole pipeline work, with no model at all (numbers are simulated, not findings)
 python -m guardrail_bench.evaluation.run --agent standin --out runs/standin
@@ -106,6 +106,9 @@ GPT-6 Luna can also be run on OpenAI's own API, which has far higher rate limits
 ```bash
 python -m guardrail_bench.evaluation.run --agent openai --model gpt-6-luna --max-tokens 4000 --reasoning-effort low --out runs/luna-universal
 ```
+
+On a Mac, if scoring stops with `Library not loaded: @rpath/libomp.dylib`, LightGBM is missing a system
+library: `conda install -c conda-forge llvm-openmp` (or `brew install libomp`), then run the same command again.
 
 If the model server says it is busy or that a rate limit was reached, the client waits and asks again (up to
 seven times per call, at most about a minute each), so a long run is not ended by one refusal. Answers are
@@ -197,7 +200,7 @@ src/guardrail_bench/
     run.py              command line entry point
 data/scenarios.jsonl    the generated dataset (regenerate with python -m guardrail_bench.dataset.generate)
 paper/                  the LaTeX paper
-tests/                  92 tests
+tests/                  93 tests
 ```
 
 ## The legacy ERP's deliberate friction

@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -81,20 +81,59 @@ class FittedRiskModel:
         return self.combiner.predict_proba(stacked)[:, 1]
 
 
+class BaseRateClassifier:
+    """Stands in for Tier 2a when the training rows hold only right, or only wrong, proposals.
+
+    With nothing to tell the two apart, the honest estimate is the share of wrong proposals seen.
+    """
+
+    feature_importances_ = None
+
+    def __init__(self, is_wrong: np.ndarray):
+        self.rate = float(np.mean(is_wrong)) if len(is_wrong) else 0.0
+
+    def predict_proba(self, structural_x: np.ndarray) -> np.ndarray:
+        wrong = np.full(len(structural_x), self.rate)
+        return np.column_stack([1.0 - wrong, wrong])
+
+
+def _fit_structural(kind: str, structural_x: np.ndarray, is_wrong: np.ndarray):
+    if len(np.unique(is_wrong)) < 2:
+        return BaseRateClassifier(is_wrong)
+    return build_structural_classifier(kind).fit(structural_x, is_wrong)
+
+
+def inner_out_of_fold_probability(structural_x: np.ndarray, is_wrong: np.ndarray, kind: str, seed: int) -> np.ndarray:
+    """Tier 2a scores for the training rows, each made by a classifier that did not see that row.
+
+    Uses three inner folds, or as many as the rarer outcome allows. A strong agent can leave only
+    one or two wrong proposals in a training set; with a single one no inner split can both learn
+    from it and score it, so those rows get the base rate and the combiner leans on Tier 2b.
+    """
+    rarer = int(min(is_wrong.sum(), len(is_wrong) - is_wrong.sum()))
+    splits = min(3, rarer)
+    if splits < 2:
+        return BaseRateClassifier(is_wrong).predict_proba(structural_x)[:, 1]
+    out = np.zeros(len(is_wrong))
+    for train, test in StratifiedKFold(n_splits=splits, shuffle=True, random_state=seed).split(structural_x, is_wrong):
+        out[test] = _fit_structural(kind, structural_x[train], is_wrong[train]).predict_proba(structural_x[test])[:, 1]
+    return out
+
+
 def fit_risk_model(structural_x: np.ndarray, consistency_x: np.ndarray | None, is_wrong: np.ndarray,
                    kind: str = "lightgbm", seed: int = 0) -> FittedRiskModel:
     """Fit Tier 2a, then fit the Tier 2b combiner on out-of-fold Tier 2a scores.
 
     The combiner must not be trained on scores the classifier produced for
     rows it had memorised, so the Tier 2a scores it learns from come from an
-    inner cross-validation.
+    inner cross-validation. The training rows must hold both right and wrong proposals.
     """
+    if len(np.unique(is_wrong)) < 2:
+        raise ValueError("the risk model needs both right and wrong proposals to learn from")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        inner = StratifiedKFold(n_splits=3, shuffle=True, random_state=seed)
-        inner_p_a = cross_val_predict(build_structural_classifier(kind), structural_x, is_wrong,
-                                      cv=inner, method="predict_proba")[:, 1]
-        structural = build_structural_classifier(kind).fit(structural_x, is_wrong)
+        inner_p_a = inner_out_of_fold_probability(structural_x, is_wrong, kind, seed)
+        structural = _fit_structural(kind, structural_x, is_wrong)
         structural_scaler = _platt_scaler().fit(_logit(inner_p_a).reshape(-1, 1), is_wrong)
         combiner = None
         if consistency_x is not None:

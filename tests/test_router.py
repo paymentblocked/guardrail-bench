@@ -231,3 +231,28 @@ def test_adapter_fixes_format_but_never_content():
     assert fixed == {"INVC_AMT": "1204.50", "TERMS_CD": 30, "LINES": [{"QTY": 2, "UNIT_PRC": "602.25"}]}
     untouched = {"RFND_AMT": "12.345", "QTY": 2.5, "NEW_CR_LMT": "lots", "TERMS_CD": "thirty"}
     assert adapt_payload(untouched) == (untouched, [])
+
+
+def test_risk_model_trains_when_an_agent_makes_only_a_handful_of_mistakes():
+    """A real 50-request trial left two wrong proposals among those passing Tier 1, which used to crash training."""
+    import numpy as np
+
+    from guardrail_bench.router.risk import cross_fitted_error_probabilities, fit_risk_model
+
+    rng = np.random.default_rng(0)
+    for kind in ("lightgbm", "logistic"):
+        for rows, wrong in ((25, 2), (25, 3), (40, 4), (12, 2), (200, 2), (60, 58)):
+            structural_x, consistency_x = rng.normal(size=(rows, 6)), rng.uniform(size=(rows, 4))
+            is_wrong = np.zeros(rows, dtype=int)
+            is_wrong[rng.choice(rows, size=wrong, replace=False)] = 1
+            folds = min(5, wrong, rows - wrong)
+            for consistency in (consistency_x, None):
+                p_error, fold_of = cross_fitted_error_probabilities(structural_x, consistency, is_wrong, kind, folds, 0)
+                assert p_error.shape == (rows,) and np.all((p_error >= 0) & (p_error <= 1)) and len(set(fold_of)) == folds
+        # a single wrong proposal in the training rows: no inner split is possible, the model still fits
+        one_wrong = np.array([1] + [0] * 19)
+        model = fit_risk_model(rng.normal(size=(20, 6)), rng.uniform(size=(20, 4)), one_wrong, kind, 0)
+        p = model.error_probability(rng.normal(size=(5, 6)), rng.uniform(size=(5, 4)))
+        assert p.shape == (5,) and np.all((p >= 0) & (p <= 1))
+    with pytest.raises(ValueError, match="both right and wrong"):
+        fit_risk_model(rng.normal(size=(10, 6)), None, np.zeros(10, dtype=int))
