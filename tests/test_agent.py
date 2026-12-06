@@ -451,3 +451,39 @@ def test_openai_own_api_gets_its_own_names_for_the_reply_cap_and_thinking_effort
     assert body["max_completion_tokens"] == 4000 and "max_tokens" not in body
     assert body["reasoning_effort"] == "low" and "reasoning" not in body
     assert "temperature" not in body and "provider" not in body and seen["key"] == "Bearer test-key-not-real"
+
+
+def test_a_name_wrapped_in_a_one_item_list_is_read_as_the_name(sandbox):
+    """A hosted Llama 3.3 70B wrote {"tool": ["get_account"]} on a third of its turns."""
+    acct = an_account(sandbox)["ACCT_NO"]
+    model = ScriptedModel([
+        '{"tool":["get_account"], "args":{"acct_no":"%s"}}' % acct,
+        '{"tool":["list_invoices"], "args":{"acct_no":"%s"}}' % acct,
+        '{"final":{"action":["call"], "endpoint":["update_credit_limit"], '
+        '"args":{"ACCT_NO":"%s", "NEW_CR_LMT":"100.00"}, "confidence":100}}' % acct])
+    proposal = LlmAgent(model).propose("S1", "set the limit to 100", sandbox)
+    assert [step["kind"] for step in proposal.steps] == ["lookup", "lookup", "proposal"]
+    assert proposal.action == "call" and proposal.endpoint == "update_credit_limit"
+    # a list of several names is not a name, and stays unreadable with its text kept
+    model = ScriptedModel(['{"tool":["get_account","get_item"], "args":{}}',
+                           '{"final": {"action": "explode"}}'])
+    odd = LlmAgent(model).propose("S1", "x", sandbox)
+    assert odd.steps[0]["kind"] == "unreadable" and odd.action == "decline"
+    assert odd.raw_reply == '{"final": {"action": "explode"}}'   # a final answer that could not be used is kept too
+
+
+def test_the_serving_host_is_recorded_and_can_be_pinned(sandbox):
+    seen = {}
+
+    def fake_server(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        answer = json.dumps({"final": {"action": "decline", "reason": "no", "confidence": 50}})
+        return httpx.Response(200, json={"provider": "SomeHost", "choices": [{"message": {"content": answer}}]})
+
+    model = OpenAICompatibleChatModel("meta-llama/llama-3.3-70b-instruct", "https://openrouter.ai/api/v1",
+                                      providers=["somehost"], transport=httpx.MockTransport(fake_server))
+    proposal = LlmAgent(model, rollouts="universal").propose("S1", "x", sandbox)
+    assert proposal.steps[0]["provider"] == "SomeHost"
+    assert seen["body"]["provider"] == {"order": ["somehost"], "allow_fallbacks": False}
+    model.complete([{"role": "user", "content": "hi"}], temperature=0.7)
+    assert seen["body"]["provider"] == {"require_parameters": True, "order": ["somehost"], "allow_fallbacks": False}

@@ -20,6 +20,7 @@ Without any model, to test the pipeline (results are simulated, not findings):
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import csv
 import json
 import os
@@ -145,6 +146,9 @@ def main() -> None:
                              "runs on models that reject a temperature")
     parser.add_argument("--reasoning-effort", choices=["low", "medium", "high"], default=None,
                         help="openrouter and openai: thinking effort for models that reason before answering")
+    parser.add_argument("--provider", action="append", default=None,
+                        help="openrouter only: serve every call from this host (repeat the flag to list fallbacks "
+                             "in order); without it OpenRouter picks a host per call")
     parser.add_argument("--base-url", default=os.environ.get("MODEL_BASE_URL"),
                         help="model server (default: Ollama on this machine, or OpenRouter for --agent openrouter)")
     parser.add_argument("--max-tokens", type=int, default=700, help="reply length cap per model call")
@@ -166,7 +170,7 @@ def main() -> None:
 
     def hosted(model_name: str, base_url: str, api_key: str = "not-needed-for-local") -> OpenAICompatibleChatModel:
         return OpenAICompatibleChatModel(model_name, base_url, api_key, max_tokens=options.max_tokens,
-                                         reasoning_effort=options.reasoning_effort)
+                                         reasoning_effort=options.reasoning_effort, providers=options.provider)
     if options.agent == "standin":
         agent, judge, simulated = StandInAgent(scenarios), StandInJudge(scenarios), True
         sampling = "The stand-in agent is simulated and samples nothing"
@@ -228,6 +232,10 @@ def main() -> None:
         "self_consistency_k": SELF_CONSISTENCY_K, "tier2a_model": options.tier2a_model, "seed": options.seed,
         "sampling": sampling, "rollout_mode": "simulated" if simulated else agent.rollouts,
         "api_spend_this_invocation": meter.summary() if meter else None,
+        # how many agent-loop calls each host served (OpenRouter names the host; empty elsewhere)
+        "hosts": dict(Counter(step["provider"] for record in records.values()
+                              for step in record["proposal"].get("steps", []) if step.get("provider"))),
+        "hosts_pinned": options.provider,
         "finished_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 

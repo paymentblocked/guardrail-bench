@@ -23,6 +23,7 @@ class Completion:
     latency_ms: float
     prompt_tokens: int
     completion_tokens: int
+    provider: str | None = None  # the host that served the call, when the service says (OpenRouter does)
 
 
 # A busy or rate-limited server is asked again instead of ending a run that may be hours in.
@@ -65,10 +66,12 @@ class OpenAICompatibleChatModel:
         transport: httpx.BaseTransport | None = None,  # tests inject a fake server here
         sleep=time.sleep,  # tests replace this so that waiting takes no time
         reasoning_effort: str | None = None,  # OpenRouter only: "low", "medium" or "high" for thinking models
+        providers: list[str] | None = None,  # OpenRouter only: use these hosts, in this order, and no others
     ):
         self.name = model
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
+        self.providers = providers
         self._sleep = sleep
         self.retries = 0  # how often a call had to be repeated, for the run's provenance
         # OpenRouter forwards a request to whichever host serves the model, and by default a host
@@ -96,6 +99,8 @@ class OpenAICompatibleChatModel:
                 payload["seed"] = seed
             if self._is_openrouter:
                 payload["provider"] = {"require_parameters": True}
+        if self.providers and self._is_openrouter:  # pin the host, so every call of a run is served the same way
+            payload["provider"] = {**payload.get("provider", {}), "order": self.providers, "allow_fallbacks": False}
         if self.reasoning_effort and self._is_openrouter:
             payload["reasoning"] = {"effort": self.reasoning_effort}
         if self.reasoning_effort and self._is_openai:
@@ -128,6 +133,7 @@ class OpenAICompatibleChatModel:
             latency_ms=latency_ms,
             prompt_tokens=int(usage.get("prompt_tokens", 0)),
             completion_tokens=int(usage.get("completion_tokens", 0)),
+            provider=body.get("provider") if isinstance(body.get("provider"), str) else None,
         )
 
     @staticmethod

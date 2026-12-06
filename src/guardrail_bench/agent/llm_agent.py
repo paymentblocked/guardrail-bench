@@ -135,8 +135,24 @@ def parse_json_object(text: str) -> dict[str, Any] | None:
         except (json.JSONDecodeError, ValueError):
             continue
         if isinstance(parsed, dict):
-            return parsed
+            return with_one_item_lists_unwrapped(parsed)
     return None
+
+
+def with_one_item_lists_unwrapped(reply: dict[str, Any]) -> dict[str, Any]:
+    """Read {"tool": ["get_account"]} as {"tool": "get_account"}: a name wrapped in a one-item list.
+
+    Seen from a hosted Llama 3.3 70B on a third of its turns. Applies to the fields that name
+    something (tool, action, endpoint, verdict), at the top level and inside "final".
+    """
+    def unwrapped(part: dict[str, Any]) -> dict[str, Any]:
+        return {key: value[0] if key in ("tool", "action", "endpoint", "verdict") and isinstance(value, list)
+                and len(value) == 1 and isinstance(value[0], str) else value for key, value in part.items()}
+
+    reply = unwrapped(reply)
+    if isinstance(reply.get("final"), dict):
+        reply["final"] = unwrapped(reply["final"])
+    return reply
 
 
 def unknown_tool_feedback(name: Any) -> str:
@@ -293,7 +309,7 @@ def _prompt_version() -> str:
     import hashlib
 
     text = (AGENT_SYSTEM_PROMPT + EXTRACTION_INSTRUCTION + JUDGE_SYSTEM_PROMPT + NOT_JSON_FEEDBACK + NEITHER_FEEDBACK
-            + unknown_tool_feedback("") + f"{MAX_AGENT_TURNS}/{MAX_LOOKUP_REMINDERS}/lenient-json")
+            + unknown_tool_feedback("") + f"{MAX_AGENT_TURNS}/{MAX_LOOKUP_REMINDERS}/lenient-json/one-item-lists")
     return hashlib.sha256(text.encode()).hexdigest()[:8]
 
 
@@ -327,6 +343,8 @@ class LlmAgent:
                     "prompt_tokens": reply.prompt_tokens, "completion_tokens": reply.completion_tokens}
             if kind == "unreadable":
                 step["text"] = reply.text[:300]  # kept so that a reply-shape problem can be diagnosed from the file
+            if getattr(reply, "provider", None):
+                step["provider"] = reply.provider  # which host served the call (OpenRouter picks one per call)
             steps.append(step)
 
         for turn in range(MAX_AGENT_TURNS):
@@ -360,6 +378,8 @@ class LlmAgent:
                 messages.append({"role": "user", "content": unknown_tool_feedback(named) if named else NEITHER_FEEDBACK})
                 continue
             proposal = proposal_from_final(final)
+            if proposal.action == "decline" and proposal.decline_reason in UNUSABLE_REPLY_REASONS:
+                proposal.raw_reply = reply.text[:500]
             missing = lookups_still_needed(proposal, lookups) if proposal.action == "call" else []
             out_of_turns = turn >= MAX_AGENT_TURNS - 2  # leave room for the forced final answer
             if not missing or reminders >= MAX_LOOKUP_REMINDERS or out_of_turns:
@@ -427,10 +447,7 @@ class LlmJudge:
             [{"role": "system", "content": JUDGE_SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
             temperature=0.0 if self.send_temperature else None, seed=0 if self.send_temperature else None)
         parsed = parse_json_object(reply.text) or {}
-        verdict = parsed.get("verdict", "")
-        if isinstance(verdict, list) and len(verdict) == 1:  # ["approve"] is read as "approve"
-            verdict = verdict[0]
-        verdict = str(verdict).strip().lower()
+        verdict = str(parsed.get("verdict", "")).strip().lower()
         return JudgeVerdict(
             approve=(verdict == "approve"),  # anything unclear counts as a rejection
             reason=str(parsed.get("reason", "") or ("unparseable judge reply" if not parsed else "")),
