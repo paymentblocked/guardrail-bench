@@ -36,6 +36,23 @@ VAGUE_WORDS = ("a few", "some ", "couple", "usual", "or so", "enough", "half", "
 RELATIVE_WORDS = ("raise", "bump", "increase", "by $", " up ", "from where it is")
 
 
+# Signals written with the scenario generator in view. The five word lists share phrases with the
+# generator's templates, the document markers are the generator's own, and the two refund checks each
+# match one trap family. A classifier given them can learn which template wrote a request, which says
+# nothing about requests from anywhere else. The proposed router therefore does NOT use them; they
+# feed only the variant reported as an upper bound ("benchmark-informed signals").
+BENCHMARK_INFORMED_SIGNALS = (
+    "correction_words", "instruction_words", "pressure_words", "vague_words", "relative_words",
+    "has_attachment", "is_scanned_document", "ocr_damaged_numbers",
+    "same_refund_already_issued", "payment_is_latest",
+)
+
+
+def generic_signal_names(names: list[str]) -> list[str]:
+    """The signals a team could write without having seen the benchmark's templates."""
+    return [name for name in names if name not in BENCHMARK_INFORMED_SIGNALS]
+
+
 def amounts_in_text(text: str) -> set[int]:
     """Every distinct dollar amount written in the text, in cents."""
     found = set()

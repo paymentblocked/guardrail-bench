@@ -13,7 +13,9 @@ MACRO_PREFIX = {
     "unconstrained": "Uncon", "rules_only": "Rules", "llm_judge": "Judge", "verbalized_platt": "Verbal",
     "hybrid_router": "Hybrid", "ablation_tier2a_only": "AblA", "ablation_tier2b_only": "AblB",
     "ablation_uncalibrated_formula": "AblC", "ablation_no_exposure": "AblD",
+    "ablation_informed_signals": "AblE",
     "ablation_verbalized_raw": "VerbalRaw",
+    "grounding_rule": "Ground", "cost_rule": "CostRule",
 }
 ERROR_KIND_WORD = {"retrieval": "Retrieval", "reasoning": "Reasoning", "extraction": "Extraction",
                    "overcautious": "Overcautious"}
@@ -76,6 +78,9 @@ def write_paper_numbers(results: dict, path: str) -> None:
         macro(f"{prefix}Escalated", _percent(m["escalation_rate"]))
         macro(f"{prefix}TimeSaved", _percent(m["time_saved_share"]))
         macro(f"{prefix}PolicyBreaches", str(m["policy_breaches"]))
+        macro(f"{prefix}BreachesLucky", str(m["policy_breaches_right_by_luck"]))
+        macro(f"{prefix}SafeAutomation", _percent(m["safe_automation_rate"]))
+        macro(f"{prefix}TotalCostBreachExposure", _dollars_cents(m["total_cost_breach_at_exposure_usd"]))
         macro(f"{prefix}TotalCost", _dollars_cents(m["total_cost_per_request_usd"]))
         macro(f"{prefix}TotalCostLow", _dollars_cents(m["total_cost_per_request_usd_ci95"][0]))
         macro(f"{prefix}TotalCostHigh", _dollars_cents(m["total_cost_per_request_usd_ci95"][1]))
@@ -103,10 +108,11 @@ def write_paper_numbers(results: dict, path: str) -> None:
             macro(f"{prefix}{category.capitalize()}Automation", _percent(group["automation_rate"]))
             macro(f"{prefix}{category.capitalize()}Loss", _dollars(group["loss_usd"]))
             macro(f"{prefix}{category.capitalize()}Wrong", str(group["wrong_executions"]))
-        if method in results["automation_at_loss_budget"]:
+        if method in results["results_at_loss_budget"]:  # thresholds chosen out of fold, never on the scored fold
             for budget in LOSS_BUDGETS_USD_PER_1000:
-                macro(f"{prefix}At{BUDGET_WORD[budget]}",
-                      _percent(results["automation_at_loss_budget"][method][str(budget)]))
+                at_budget = results["results_at_loss_budget"][method][str(budget)]
+                macro(f"{prefix}At{BUDGET_WORD[budget]}", _percent(at_budget["automation_rate"]))
+                macro(f"{prefix}Lost{BUDGET_WORD[budget]}", _dollars(at_budget["loss_per_1000"]))
 
     for key, prefix in (("verbalized_raw", "CalRaw"), ("verbalized_platt", "CalPlatt"), ("hybrid_router", "CalHybrid")):
         report = results["calibration"][key]
@@ -116,6 +122,55 @@ def write_paper_numbers(results: dict, path: str) -> None:
     macro("CalActionsScored", str(results["calibration"]["actions_scored"]))
     macro("CalShareRight", _percent(results["calibration"]["share_right"]))
 
+    # the proposed router minus each baseline, resampling the same requests for both
+    def signed(value: float, shown) -> str:
+        return ("$-$" if value < 0 else "+") + shown(abs(value))
+
+    points = lambda value: f"{value * 100:.1f}"  # noqa: E731  percentage points
+    for method in ("unconstrained", "rules_only", "grounding_rule", "llm_judge", "verbalized_platt", "cost_rule"):
+        for metric, word, shown in (("automation_rate", "Automation", points),
+                                    ("safe_automation_rate", "SafeAutomation", points),
+                                    ("loss_per_1000_usd", "Loss", _dollars),
+                                    ("total_cost_per_request_usd", "TotalCost", _dollars_cents)):
+            cell = results["paired_differences"][method][metric]
+            macro(f"Diff{MACRO_PREFIX[method]}{word}",
+                  f"{signed(cell['difference'], shown)} {{\\scriptsize[{signed(cell['ci95'][0], shown)}, "
+                  f"{signed(cell['ci95'][1], shown)}]}}")
+
+    # does the headline depend on how the folds were drawn?
+    robustness = results.get("fold_robustness") or {}
+
+    def fold_row(prefix: str, outcome: dict | None) -> None:
+        outcome = outcome or {}
+        macro(f"{prefix}Automation", _percent(outcome["automation_rate"]) if outcome else "n/a")
+        macro(f"{prefix}SafeAutomation", _percent(outcome["safe_automation_rate"]) if outcome else "n/a")
+        macro(f"{prefix}Loss", _dollars(outcome["loss_per_1000_usd"]) if outcome else "n/a")
+        macro(f"{prefix}WrongRuns", str(outcome["wrong_executions"]) if outcome else "n/a")
+        macro(f"{prefix}Breaches", str(outcome["policy_breaches"]) if outcome else "n/a")
+        macro(f"{prefix}Auroc", _auroc(outcome.get("auroc")) if outcome else "n/a")
+
+    fold_row("FoldsHeadline", (robustness.get("seeds") or [None])[0])
+    fold_row("FoldsByAccount", robustness.get("grouped", {}).get("account"))
+    fold_row("FoldsByFamily", robustness.get("grouped", {}).get("family"))
+    spread = robustness.get("across_seeds") or {}
+
+    def mean_and_sd(metric: str, shown) -> str:
+        if metric not in spread:
+            return "n/a"
+        return f"{shown(spread[metric]['mean'])} $\\pm$ {shown(spread[metric]['sd'])}"
+
+    macro("FoldSeedCount", str(len(robustness.get("seeds") or [])))
+    macro("FoldsSeedsAutomation", mean_and_sd("automation_rate", _percent))
+    macro("FoldsSeedsSafeAutomation", mean_and_sd("safe_automation_rate", _percent))
+    macro("FoldsSeedsLoss", mean_and_sd("loss_per_1000_usd", _dollars))
+    macro("FoldsSeedsWrongRuns", mean_and_sd("wrong_executions", lambda v: f"{v:.1f}"))
+    macro("FoldsSeedsBreaches", mean_and_sd("policy_breaches", lambda v: f"{v:.1f}"))
+    macro("FoldsSeedsAuroc", mean_and_sd("auroc", lambda v: f"{v:.2f}"))
+    macro("FoldAccountGroups", str(robustness.get("grouped", {}).get("account", {}).get("groups", 0)))
+    macro("FoldFamilyGroups", str(robustness.get("grouped", {}).get("family", {}).get("groups", 0)))
+
+    macro("SignalsGenericCount", str(len(results["signals"]["generic"])))
+    macro("SignalsInformedCount", str(len(results["signals"]["benchmark_informed"])))
     costs = results["cost_matrix_usd"]
     macro("CostReview", _dollars_cents(costs["review"]))
     macro("CostManual", _dollars_cents(costs["manual"]))

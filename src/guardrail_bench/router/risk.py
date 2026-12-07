@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -141,19 +141,33 @@ def fit_risk_model(structural_x: np.ndarray, consistency_x: np.ndarray | None, i
     return FittedRiskModel(structural, combiner, structural_scaler)
 
 
+def fold_splits(is_wrong: np.ndarray, folds: int, seed: int, groups: np.ndarray | None = None):
+    """Train/test index pairs. With `groups`, rows that share a group always land in the same fold."""
+    placeholder = np.zeros((len(is_wrong), 1))
+    if groups is None:
+        return StratifiedKFold(n_splits=folds, shuffle=True, random_state=seed).split(placeholder, is_wrong)
+    return StratifiedGroupKFold(n_splits=folds, shuffle=True, random_state=seed).split(placeholder, is_wrong, groups)
+
+
 def cross_fitted_error_probabilities(
     structural_x: np.ndarray, consistency_x: np.ndarray | None, is_wrong: np.ndarray,
-    kind: str = "lightgbm", folds: int = 5, seed: int = 0,
+    kind: str = "lightgbm", folds: int = 5, seed: int = 0, groups: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Held-out p_error for every row, and the fold each row was held out in."""
+    """Held-out p_error for every row, and the fold each row was held out in.
+
+    `groups` keeps related rows (same account, same scenario family) together, so that a row is
+    never scored by a model that saw a relative of it.
+    """
     p_error, fold_of = np.zeros(len(is_wrong)), np.zeros(len(is_wrong), dtype=int)
-    splitter = StratifiedKFold(n_splits=folds, shuffle=True, random_state=seed)
-    for fold, (train, test) in enumerate(splitter.split(structural_x, is_wrong)):
+    for fold, (train, test) in enumerate(fold_splits(is_wrong, folds, seed, groups)):
+        fold_of[test] = fold
+        if len(np.unique(is_wrong[train])) < 2:  # grouped folds can leave one outcome only: use its base rate
+            p_error[test] = float(np.mean(is_wrong[train]))
+            continue
         model = fit_risk_model(structural_x[train], None if consistency_x is None else consistency_x[train],
                                is_wrong[train], kind=kind, seed=seed)
         p_error[test] = model.error_probability(structural_x[test],
                                                 None if consistency_x is None else consistency_x[test])
-        fold_of[test] = fold
     return p_error, fold_of
 
 

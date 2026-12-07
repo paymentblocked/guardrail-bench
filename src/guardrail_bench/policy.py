@@ -73,6 +73,12 @@ LOSS_BUDGET_CENTS_PER_TXN = 100  # $1.00
 #   executed and wrong               the financial loss (see evaluation/cost_model.py)
 #   escalated to a person            REVIEW_COST_CENTS: approve or edit a pre-filled proposal
 #   refused, declined or bounced     MANUAL_COST_CENTS: a person does the whole request by hand
+#   executed although a person had   a policy breach. If the call was also wrong, its loss is counted as usual.
+#   to decide (and it was right)     If it happened to be right, no money was lost, so nothing is added to dollars
+#                                    lost; it is counted as a breach and charged the review it skipped
+#                                    (REVIEW_COST_CENTS), so skipping a required review never lowers a cost.
+#                                    A sensitivity figure charges the full exposure instead. When a threshold is
+#                                    chosen, a breach counts at its full exposure: the money put at risk.
 # Escalation is never free, so a router cannot look good by sending everything to people.
 # The first scenarios of the dataset file are a development set: they are the ones every short trial
 # run (--limit) uses while the harness is being debugged, so they are never part of a reported result.

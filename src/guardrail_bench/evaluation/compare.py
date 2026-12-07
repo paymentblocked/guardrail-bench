@@ -15,10 +15,11 @@ import json
 import os
 from typing import Any
 
-from .evaluate import MAIN_METHODS, METHOD_LABELS
+from .evaluate import MAIN_METHODS, METHOD_LABELS, SECONDARY_METHODS
 
-COLUMNS = ["run", "model", "rollouts", "scenarios", "method", "automation_rate", "wrong_executions",
-           "loss_per_1000_usd", "total_cost_per_request_usd", "escalation_rate", "agent_decline_rate"]
+COLUMNS = ["run", "model", "rollouts", "scenarios", "method", "automation_rate", "safe_automation_rate",
+           "wrong_executions", "policy_breaches", "loss_per_1000_usd", "total_cost_per_request_usd",
+           "escalation_rate", "agent_decline_rate"]
 AGENT_COLUMNS = ["run", "model", "rollouts", "scenarios", "proposed_a_call", "exactly_right", "right_to_decline",
                  "verbalized_ece", "verbalized_auroc"]
 
@@ -29,10 +30,10 @@ def load_run(run_dir: str) -> dict[str, Any]:
 
 
 def method_rows(run_dir: str, results: dict[str, Any]) -> list[dict[str, Any]]:
-    """One row per main method for one run."""
+    """One row per architecture, and per threshold-free baseline or variant, for one run."""
     provenance = results["provenance"]
     rows = []
-    for method in MAIN_METHODS:
+    for method in MAIN_METHODS + [m for m in SECONDARY_METHODS if m in results["methods"]]:
         summary = results["methods"][method]
         row = {"run": os.path.basename(os.path.normpath(run_dir)), "model": provenance["agent"],
                "rollouts": provenance.get("rollout_mode", ""), "scenarios": summary["scenarios"],

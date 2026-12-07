@@ -111,6 +111,28 @@ def scenarios_to_score(all_scenarios, run_scenarios, include_development: bool =
     return held_out, [s for s in run_scenarios if s.scenario_id in development_ids]
 
 
+def host_report(records: dict, pinned: list[str] | None) -> dict:
+    """Which hosts served the agent's calls, how often each sent a reply that could not be read, and
+    whether a pinned run holds answers that some other host served (answers cached before the pin)."""
+    calls, unreadable = Counter(), Counter()
+    for record in records.values():
+        for step in record["proposal"].get("steps", []):
+            if step.get("provider"):
+                calls[step["provider"]] += 1
+                unreadable[step["provider"]] += step.get("kind") == "unreadable"
+
+    def plain(name: str) -> str:  # "DeepInfra" and "deepinfra/turbo" name the same host
+        return "".join(ch for ch in name.split("/")[0].lower() if ch.isalnum())
+
+    wanted = {plain(name) for name in pinned or []}
+    return {
+        "hosts": dict(calls),
+        "unreadable_replies_by_host": {host: int(unreadable[host]) for host in calls},
+        "calls_from_hosts_not_pinned": int(sum(n for host, n in calls.items() if plain(host) not in wanted))
+        if wanted else 0,
+    }
+
+
 def describe_dataset(scenarios) -> dict:
     """Counts that describe the dataset, so the paper never quotes them by hand."""
     by_category, by_subtype = {}, {}
@@ -260,12 +282,16 @@ def main() -> None:
         "sampling": sampling, "rollout_mode": "simulated" if simulated else agent.rollouts,
         "api_spend_this_invocation": meter.summary() if meter else None,
         # how many agent-loop calls each host served (OpenRouter names the host; empty elsewhere)
-        "hosts": dict(Counter(step["provider"] for record in records.values()
-                              for step in record["proposal"].get("steps", []) if step.get("provider"))),
+        **host_report({s.scenario_id: records[s.scenario_id] for s in scenarios}, options.provider),
         "hosts_pinned": options.provider,
         "finished_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
+    if results["provenance"]["calls_from_hosts_not_pinned"]:
+        print(f"\nWARNING: {results['provenance']['calls_from_hosts_not_pinned']} model calls in this run were "
+              f"served by a host other than --provider {' '.join(options.provider)}. They are answers saved "
+              f"before the host was pinned. To redo them on the pinned host, delete {proposals_path} "
+              "and run the same command again.")
     results["dataset"] = describe_dataset(scored)
 
     write_per_scenario_csv(os.path.join(options.out, "per_scenario.csv"), results)

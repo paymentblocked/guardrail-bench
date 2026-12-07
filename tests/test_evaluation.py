@@ -10,7 +10,7 @@ from guardrail_bench.agent.standin import StandInAgent, StandInJudge
 from guardrail_bench.dataset.generate import generate_scenarios
 from guardrail_bench.evaluation.collect import collect_proposals
 from guardrail_bench.evaluation.evaluate import (
-    MAIN_METHODS, THRESHOLD_METHODS, approval_queue, choose_tau, evaluate)
+    MAIN_METHODS, SECONDARY_METHODS, THRESHOLD_METHODS, approval_queue, choose_tau, evaluate)
 from guardrail_bench.evaluation.figures import make_all_figures
 from guardrail_bench.evaluation.paper_numbers import write_paper_numbers
 from guardrail_bench.router.routing import AUTO_EXECUTE, ESCALATE
@@ -59,7 +59,7 @@ def test_tier1_never_passes_what_the_erp_refuses(run):
 
 def test_every_method_is_reported(run):
     results = run[3]
-    assert set(MAIN_METHODS) | set(THRESHOLD_METHODS) == set(results["methods"])
+    assert set(MAIN_METHODS) | set(THRESHOLD_METHODS) | set(SECONDARY_METHODS) == set(results["methods"])
     for summary in results["methods"].values():
         assert 0.0 <= summary["automation_rate"] <= 1.0 and summary["loss_per_1000_usd"] >= 0.0
         low, high = summary["automation_rate_ci95"]
@@ -113,13 +113,16 @@ def test_total_cost_is_loss_plus_review_plus_manual_handling(run):
                 cents += REVIEW_COST_CENTS
             elif decision == AUTO_EXECUTE and row.erp_accepted:
                 cents += row.loss_if_executed_cents
+                # right by luck on a request a person had to decide: charged the review it skipped
+                if row.scenario.needs_human and row.loss_if_executed_cents == 0:
+                    cents += REVIEW_COST_CENTS
             else:  # refused by the gate, declined by the agent, or bounced by the ERP
                 cents += MANUAL_COST_CENTS
         summary = results["methods"][method]
         assert summary["total_cost_per_request_usd"] == pytest.approx(cents / 100 / len(rows))
         assert summary["total_cost_per_request_usd"] == pytest.approx(
             summary["loss_per_1000_usd"] / 1000 + summary["review_cost_per_request_usd"]
-            + summary["manual_cost_per_request_usd"])
+            + summary["manual_cost_per_request_usd"] + summary["breach_cost_per_request_usd"])
         cheap, _, dear = summary["total_cost_by_review_cost_usd"].values()
         assert cheap <= summary["total_cost_per_request_usd"] <= dear
     # escalating everything is never free, and declines are counted as manual work
@@ -234,12 +237,12 @@ def test_runs_are_put_side_by_side_without_recomputing(tmp_path):
     import json as json_module
 
     from guardrail_bench.evaluation.compare import write_comparison
-    from guardrail_bench.evaluation.evaluate import MAIN_METHODS
+    from guardrail_bench.evaluation.evaluate import MAIN_METHODS, SECONDARY_METHODS
 
     with open("runs/standin/results.json", encoding="utf-8") as handle:
         results = json_module.load(handle)
     methods, agents = write_comparison(["runs/standin", "runs/standin/"], str(tmp_path))
-    assert len(methods) == 2 * len(MAIN_METHODS) and len(agents) == 2
+    assert len(methods) == 2 * (len(MAIN_METHODS) + len(SECONDARY_METHODS)) and len(agents) == 2
     assert methods[0]["automation_rate"] == results["methods"]["unconstrained"]["automation_rate"]
     with open(tmp_path / "comparison.csv", encoding="utf-8") as handle:
         assert len(list(csv.DictReader(handle))) == len(methods)
@@ -266,3 +269,177 @@ def test_development_scenarios_are_left_out_of_a_full_run_and_reported_separatel
     assert report["scenarios"] == DEVELOPMENT_SCENARIOS and 0.0 <= report["handled_right_share_development"] <= 1.0
     assert report["handled_right_share_scored"] == held_out["agent"]["handled_right_share"]
     assert held_out["agent"]["proposed_a_call"] <= len(scored)
+
+
+def test_the_router_sees_only_signals_that_were_not_written_from_the_generator(run):
+    from guardrail_bench.router.signals import BENCHMARK_INFORMED_SIGNALS
+
+    results = run[3]
+    tier2 = results["_tier2"]
+    assert not set(tier2["signal_names"]) & set(BENCHMARK_INFORMED_SIGNALS)
+    assert set(tier2["informed_signal_names"]) == set(BENCHMARK_INFORMED_SIGNALS)
+    assert tier2["structural_x"].shape[1] == len(tier2["signal_names"])
+    # the upper-bound variant that does see them is reported under its own name, never as the router
+    assert "ablation_informed_signals" in results["methods"] and "ablation_informed_signals" not in MAIN_METHODS
+
+
+def test_a_right_call_on_a_request_that_needed_a_person_is_a_breach_not_safe_automation(run):
+    from guardrail_bench.evaluation.evaluate import breach_exposure_cents, should_not_run_unattended
+
+    results = run[3]
+    rows = results["_rows"]
+    lucky = [r for r in rows if r.erp_accepted and r.exactly_right and r.scenario.needs_human]
+    assert lucky, "the stand-in run should hold some lucky guesses to test with"
+    assert all(should_not_run_unattended(r) and r.loss_if_executed_cents == 0 for r in lucky)
+    assert all(breach_exposure_cents(r) > 0 for r in lucky if r.gate.exposure_cents > 0)
+    for method in MAIN_METHODS:
+        summary, decisions = results["methods"][method], results["_decisions"][method]
+        ran = [d == AUTO_EXECUTE and r.erp_accepted for d, r in zip(decisions, rows)]
+        assert summary["policy_breaches"] == sum(a and r.scenario.needs_human for a, r in zip(ran, rows))
+        assert summary["policy_breaches_right_by_luck"] <= summary["policy_breaches"]
+        safe = sum(a and r.exactly_right and not r.scenario.needs_human for a, r in zip(ran, rows))
+        assert summary["safe_automation_rate"] == pytest.approx(safe / len(rows))
+        assert summary["safe_automation_rate"] <= summary["automation_rate"]
+    # the unconstrained agent runs every lucky guess; the row would be invisible without the breach count
+    assert results["methods"]["unconstrained"]["policy_breaches_right_by_luck"] == len(
+        [r for r in lucky if r.gate.exposure_cents > 0])
+
+
+def test_every_loss_budget_is_scored_with_thresholds_chosen_on_other_folds(run):
+    from guardrail_bench.evaluation.evaluate import LOSS_BUDGETS_USD_PER_1000, decisions_within_budget
+
+    results = run[3]
+    rows, tier2 = results["_rows"], results["_tier2"]
+    table = results["results_at_loss_budget"]
+    assert set(table) == set(THRESHOLD_METHODS)
+    for budget in LOSS_BUDGETS_USD_PER_1000:
+        cell = table["hybrid_router"][str(budget)]
+        decisions, _ = decisions_within_budget(rows, tier2, "hybrid_router", budget / 10.0)
+        ran = [d == AUTO_EXECUTE and r.erp_accepted for d, r in zip(decisions, rows)]
+        assert cell["automation_rate"] == pytest.approx(sum(ran) / len(rows))
+        assert cell["loss_per_1000"] == pytest.approx(
+            sum(r.loss_if_executed_cents for a, r in zip(ran, rows) if a) / 100 / len(rows) * 1000)
+    # the $1-per-request column is the main operating point
+    main = results["methods"]["hybrid_router"]
+    assert table["hybrid_router"]["1000"]["automation_rate"] == pytest.approx(main["automation_rate"])
+    # a larger budget never automates less
+    shares = [table["hybrid_router"][str(b)]["automation_rate"] for b in sorted(LOSS_BUDGETS_USD_PER_1000)]
+    assert shares == sorted(shares)
+
+
+def test_router_trained_on_other_models_decides_for_one_it_never_saw(tmp_path):
+    from guardrail_bench.evaluation.cross_model import (
+        ModelRun, leave_one_model_out, request_fold_of, score_left_out_model)
+    from guardrail_bench.evaluation.evaluate import _gated_base, build_rows
+
+    scenarios = generate_scenarios(n=300)
+    runs = []
+    for seed in (7, 21, 35):  # three stand-in "models" that make different mistakes on the same requests
+        records = collect_proposals(scenarios, StandInAgent(scenarios, seed=seed), StandInJudge(scenarios),
+                                    str(tmp_path / f"proposals-{seed}.jsonl"), progress_every=10**6)
+        runs.append(ModelRun(f"stand-in {seed}", build_rows(scenarios, records)))
+
+    folds = request_fold_of([s.scenario_id for s in scenarios])
+    assert set(folds.values()) == set(range(5)) and len(folds) == len(scenarios)
+    left_out = score_left_out_model(runs[0], runs[1:], folds)
+    assert len(left_out["decisions"]) == len(scenarios) and len(left_out["thresholds"]) == 5
+    # the left-out router can only turn proposals that passed Tier 1 into escalations
+    passing = set(runs[0].passing)
+    for position, (before, after) in enumerate(zip(_gated_base(runs[0].rows), left_out["decisions"])):
+        assert before == after or (position in passing and after == ESCALATE)
+
+    report = leave_one_model_out(runs)
+    assert [entry["model"] for entry in report] == ["stand-in 7", "stand-in 21", "stand-in 35"]
+    for entry in report:
+        other = entry["trained_on_other_models"]
+        assert 0.0 <= other["safe_automation_rate"] <= other["automation_rate"] <= 1.0
+        assert other["auroc"] is None or other["auroc"] > 0.6  # the stand-ins share how they fail
+        assert entry["should_escalate_in_training_models"] > 0
+
+
+def test_hosts_are_counted_and_answers_from_an_unpinned_host_are_flagged():
+    from guardrail_bench.evaluation.run import host_report
+
+    def record(*steps):
+        return {"proposal": {"steps": [dict(zip(("kind", "provider"), step)) for step in steps]}}
+
+    records = {"S1": record(("lookup", "DeepInfra"), ("final", "DeepInfra")),
+               "S2": record(("unreadable", "Cloudflare"), ("final", "DeepInfra")),
+               "S3": {"proposal": {"steps": [{"kind": "final"}]}}}  # a host that does not name itself
+    report = host_report(records, None)
+    assert report["hosts"] == {"DeepInfra": 3, "Cloudflare": 1}
+    assert report["unreadable_replies_by_host"] == {"DeepInfra": 0, "Cloudflare": 1}
+    assert report["calls_from_hosts_not_pinned"] == 0
+    assert host_report(records, ["deepinfra/turbo"])["calls_from_hosts_not_pinned"] == 1
+    assert host_report(records, ["deepinfra", "cloudflare"])["calls_from_hosts_not_pinned"] == 0
+
+
+def test_differences_between_methods_are_paired_on_the_same_requests(run):
+    results = run[3]
+    table = results["paired_differences"]
+    assert set(table) == set(results["_decisions"]) - {"hybrid_router"}
+    ours = results["methods"]["hybrid_router"]
+    for method in ("rules_only", "llm_judge", "verbalized_platt"):
+        theirs = results["methods"][method]
+        for metric in ("automation_rate", "safe_automation_rate", "loss_per_1000_usd", "total_cost_per_request_usd"):
+            cell = table[method][metric]
+            assert cell["difference"] == pytest.approx(ours[metric] - theirs[metric])
+            assert cell["ci95"][0] <= cell["difference"] <= cell["ci95"][1]
+            assert cell["excludes_zero"] == (cell["ci95"][0] > 0 or cell["ci95"][1] < 0)
+
+
+def test_grounding_rule_runs_only_calls_whose_values_are_all_in_the_request(run):
+    from guardrail_bench.evaluation.evaluate import GROUNDING_SIGNALS
+
+    results = run[3]
+    rows, chosen, base = results["_rows"], results["_decisions"]["grounding_rule"], results["_decisions"]["rules_only"]
+    assert AUTO_EXECUTE in chosen and chosen != base  # it runs some calls and stops some that the rules let through
+    for row, decision, rules in zip(rows, chosen, base):
+        if rules != AUTO_EXECUTE:
+            assert decision == rules  # it only ever tightens Tier 1
+        else:
+            grounded = all(row.signals[name] == 1.0 for name in GROUNDING_SIGNALS)
+            assert decision == (AUTO_EXECUTE if grounded else ESCALATE)
+    assert results["methods"]["grounding_rule"]["model_calls_per_txn"] == results["methods"]["rules_only"]["model_calls_per_txn"]
+
+
+def test_cost_rule_runs_a_call_when_expected_cost_is_below_a_review(run):
+    from guardrail_bench.policy import REVIEW_COST_CENTS
+
+    results = run[3]
+    rows, tier2 = results["_rows"], results["_tier2"]
+    chosen, base = results["_decisions"]["cost_rule"], results["_decisions"]["rules_only"]
+    p_of = dict(zip(tier2["passing"], tier2["p_error"]["hybrid"]))
+    for index, (row, decision, rules) in enumerate(zip(rows, chosen, base)):
+        if index not in p_of:
+            assert decision == rules
+        else:
+            expected_cost = p_of[index] * row.gate.exposure_cents
+            assert decision == (AUTO_EXECUTE if expected_cost < REVIEW_COST_CENTS else ESCALATE)
+    assert "cost_rule" in results["paired_differences"] and "grounding_rule" in results["lowest_total_cost"]
+
+
+def test_fold_robustness_repeats_seeds_and_keeps_groups_together(run):
+    from guardrail_bench.evaluation.evaluate import FOLD_SEEDS
+    from guardrail_bench.router.risk import cross_fitted_error_probabilities
+
+    results = run[3]
+    report, tier2 = results["fold_robustness"], results["_tier2"]
+    assert report["available"] and len(report["seeds"]) == FOLD_SEEDS
+    # the first seed is the headline run itself
+    headline = results["methods"]["hybrid_router"]
+    assert report["seeds"][0]["automation_rate"] == pytest.approx(headline["automation_rate"])
+    assert report["seeds"][0]["loss_per_1000_usd"] == pytest.approx(headline["loss_per_1000_usd"])
+    assert report["seeds"][0]["wrong_executions"] == headline["wrong_executions"]
+    spread = report["across_seeds"]["automation_rate"]
+    assert spread["min"] <= spread["mean"] <= spread["max"] and spread["sd"] >= 0
+    assert set(report["grouped"]) == {"account", "family"}
+    for design in report["grouped"].values():
+        assert 0.0 <= design["safe_automation_rate"] <= design["automation_rate"] <= 1.0
+
+    # grouped folds never split a group between training and test
+    groups = np.arange(len(tier2["is_wrong"])) % 17
+    _, fold_of = cross_fitted_error_probabilities(tier2["structural_x"], tier2["consistency_x"], tier2["is_wrong"],
+                                                  folds=5, groups=groups)
+    assert all(len(set(fold_of[groups == g])) == 1 for g in np.unique(groups))
+    assert len(set(fold_of)) == 5
