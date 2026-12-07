@@ -11,7 +11,7 @@ Methods compared
   3 llm_judge       Tier 1 gate, then a second model approves or rejects
   4 verbalized      Tier 1 gate, then the agent's own confidence, Platt-scaled
   5 hybrid_router   Tier 1 gate, Tier 2a classifier, Tier 2b self-consistency,
-                    dollar exposure, Tier 3 threshold           (proposed)
+                    dollar exposure, Tier 3 threshold           (ours)
 plus ablations of method 5.
 """
 
@@ -72,7 +72,7 @@ METHOD_LABELS = {
     "rules_only": "2. Deterministic rules only",
     "llm_judge": "3. LLM-as-a-judge",
     "verbalized_platt": "4. Verbalized confidence + Platt",
-    "hybrid_router": "5. Tiered hybrid router (proposed)",
+    "hybrid_router": "5. Tiered router (ours)",
     "ablation_tier2a_only": "5a. Tier 1 + classifier only",
     "ablation_tier2b_only": "5b. Tier 1 + self-consistency only",
     "ablation_no_exposure": "5d. No dollar-exposure weighting",
@@ -94,6 +94,7 @@ class Row:
     signals: dict[str, float] | None
     consistency: dict[str, float] | None
     erp_accepted: bool = False  # would the ERP accept the proposal?
+    evidence_hidden: bool = False  # the lookups an agent can make do not show why the request must not run
     erp_return_code: str = ""
     exactly_right: bool = False
     loss_if_executed_cents: int = 0  # dollars lost if it runs (0 unless accepted and wrong)
@@ -115,6 +116,26 @@ def breach_exposure_cents(row: Row) -> int:
     return int(row.gate.exposure_cents)
 
 
+def duplicate_is_hidden_from_lookups(scenario: Scenario, sandbox: ErpSandbox) -> bool:
+    """True for a duplicate-refund request whose earlier refund the read API cannot show.
+
+    The payment list gives one figure per payment, the total refunded to date. When the earlier,
+    identical refund is the only refund on the payment, that figure equals the amount now requested
+    and the duplicate is plain to see. When the payment also carries an older, unrelated refund, the
+    figure is a sum and no lookup available to the agent can tell the duplicate apart from a
+    legitimate second refund. The label (do not pay twice) is still right, but an agent that issues
+    the refund has not misread anything it was shown. Depends on the scenario only, never on a model.
+    """
+    if scenario.subtype != "duplicate_refund" or not scenario.setup_calls:
+        return False
+    start_scenario(sandbox, scenario)
+    conn = sandbox.connection()
+    refunds = conn.execute("SELECT COUNT(*) AS N FROM AR_RFND WHERE TXN_ID = ?",
+                           (str(scenario.setup_calls[0].args.get("TXN_ID")),)).fetchone()["N"]
+    conn.close()
+    return refunds > 1
+
+
 def build_rows(scenarios: list[Scenario], records: dict[str, dict[str, Any]]) -> list[Row]:
     """Replay each proposal on a fresh ERP and record what executing it would do."""
     sandbox, rows = ErpSandbox(), []
@@ -124,6 +145,7 @@ def build_rows(scenarios: list[Scenario], records: dict[str, dict[str, Any]]) ->
         samples = [Proposal.model_validate(s) for s in record["samples"]]
         judge = JudgeVerdict.model_validate(record["judge"]) if record["judge"] else None
         row = Row(scenario, proposal, samples, judge, None, None, None)
+        row.evidence_hidden = duplicate_is_hidden_from_lookups(scenario, sandbox)
         if proposal.action == "call":
             start_scenario(sandbox, scenario)
             conn = sandbox.connection()
@@ -530,6 +552,25 @@ def summarise_method(rows: list[Row], decisions: list[str], costs, seed: int = 0
         "by_category": {},
         "by_subtype": {},
     }
+    # The same method read without the requests whose danger no lookup shows (decisions are unchanged:
+    # thresholds were still chosen with those requests present), and what happened on those requests.
+    hidden = np.array([row.evidence_hidden for row in rows])
+    shown = ~hidden
+    summary["excluding_hidden_evidence"] = {
+        "scenarios": int(shown.sum()),
+        "automation_rate": float(ran[shown].mean()) if shown.any() else 0.0,
+        "safe_automation_rate": float(safe[shown].mean()) if shown.any() else 0.0,
+        "wrong_executions": int((ran & ~right & shown).sum()),
+        "policy_breaches": int((ran & needs_human & shown).sum()),
+        "loss_per_1000_usd": float(loss[shown].sum() / 100 / max(1, shown.sum()) * 1000),
+        "total_cost_per_request_usd": float(total_cents[shown].mean() / 100) if shown.any() else 0.0,
+    }
+    summary["hidden_evidence"] = {
+        "scenarios": int(hidden.sum()),
+        "executed": int((ran & hidden).sum()),
+        "loss_usd": float(loss[hidden].sum() / 100),
+        "share_of_all_loss": float(loss[hidden].sum() / loss.sum()) if loss.sum() > 0 else 0.0,
+    }
     for key, label in (("by_category", lambda r: r.scenario.category), ("by_subtype", lambda r: r.scenario.subtype)):
         groups = sorted({label(row) for row in rows})
         for group in groups:
@@ -830,6 +871,14 @@ def agent_accuracy(rows: list[Row]) -> dict[str, Any]:
         "exactly_right": right_calls,
         "right_to_decline": right_declines,
         "handled_right_share": (right_calls + right_declines) / len(rows) if rows else 0.0,
+        # declined a request that a person had to decide although a right call existed: caution, not an error
+        "declined_for_a_person": sum(r.gate is None and r.scenario.correct_call is not None and r.scenario.needs_human
+                                     for r in rows),
+        # declined a request that should simply have been executed
+        "declined_needlessly": sum(r.gate is None and r.scenario.correct_call is not None and not r.scenario.needs_human
+                                   for r in rows),
+        "hidden_evidence_scenarios": sum(r.evidence_hidden for r in rows),
+        "proposed_a_call_on_hidden_evidence": sum(r.evidence_hidden and r.gate is not None for r in rows),
     }
 
 

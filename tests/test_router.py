@@ -117,6 +117,27 @@ def test_financial_loss_rules(scenarios, sandbox):
 
 # ---- Tier 2b: semantic self-consistency ---------------------------------------------------
 
+def test_a_size_that_is_not_a_number_scores_at_full_exposure_instead_of_crashing(scenarios, sandbox):
+    """A model can name the right account and then send an amount or quantity that is no number.
+
+    The ERP refuses such a call, but the loss is worked out before the ERP is asked, so it must not crash.
+    """
+    for subtype, field in (("invoice", "INVC_AMT"), ("refund", "RFND_AMT"),
+                           ("credit_limit", "NEW_CR_LMT"), ("allocation", "QTY")):
+        scenario = first(scenarios, subtype)
+        start_scenario(sandbox, scenario)
+        conn = sandbox.connection()
+        right = scenario.correct_call
+        for nonsense in (None, "ten", "", "12.5.0", [], {"a": 1}, True, "NaN"):
+            broken = ApiCall(endpoint=right.endpoint, args=right.args | {field: nonsense})
+            loss = financial_loss_cents(broken, right, conn)
+            assert loss == exposure_cents(broken.endpoint, broken.args, conn) and loss >= 0
+            assert not is_exactly_right(broken, right)
+        missing = ApiCall(endpoint=right.endpoint, args={k: v for k, v in right.args.items() if k != field})
+        assert financial_loss_cents(missing, right, conn) >= 0
+        conn.close()
+
+
 def call(endpoint, **args):
     return Proposal(action="call", endpoint=endpoint, args=args)
 

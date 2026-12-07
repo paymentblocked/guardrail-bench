@@ -1,0 +1,1102 @@
+\documentclass[10pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}
+\usepackage{courier}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\setlist{nosep,leftmargin=1.4em}
+\captionsetup{font=small,labelfont=bf}
+
+% Every number in this paper is a macro written by the benchmark
+% (guardrail_bench.evaluation.paper_numbers). Build with:  ./build.sh runs/<name>
+\input{generated/paper_numbers.tex}
+% Cross-model tables and per-model numbers (guardrail_bench.evaluation.paper_tables).
+\input{generated/cross_model.tex}
+% The model whose run directory was given to build.sh; change both together.
+\newcommand{\ReferenceName}{\LlamaLargeName}
+
+% Sentences that INTERPRET the results are wrapped in \CheckClaim so they are
+% easy to find and re-read against a new run. Set \drafttrue to highlight them.
+\newif\ifdraft \drafttrue
+\newcommand{\CheckClaim}[1]{\ifdraft\textcolor{orange!75!black}{#1}\else#1\fi}
+\newcommand{\SimulatedNote}{\ifnum\ResultsAreSimulated=1 \textcolor{red}{\textbf{[Simulated stand-in agent: placeholder numbers, not findings.]}} \fi}
+
+% Alternative title under consideration:
+%   Beyond Binary Accuracy: Cost-Calibrated Guardrails for AI Agents in Legacy Enterprise Systems
+\title{LegacyERP-Bench: Routing LLM Agent Write Actions\\Under Asymmetric Financial Risk}
+\author{Ryan\thanks{Code, data and the one-command runner: repository URL to be added.}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\ifnum\ResultsAreSimulated=1
+\noindent\fcolorbox{red}{red!6}{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{\textbf{Draft built from a simulated run.}
+Every number, table and figure below was produced by the pipeline's stand-in agent, which is a testing device and
+not a language model. They show that the pipeline works end to end. They are \emph{not} results.
+Rebuild with a real run (\texttt{./build.sh runs/<name>}) before reading any conclusion from this document.}}
+\medskip
+\fi
+
+\begin{abstract}
+Businesses that run on legacy systems spend human time translating unstructured requests (emails, tickets,
+scanned invoices) into rigid system actions such as refunds, invoices and credit-limit changes. A tool-calling
+LLM agent can do that translation, but an unchecked agent corrupts financial state silently, while
+routing everything through a person saves no time. Existing tool-use benchmarks score task completion and
+weigh every error the same; they do not price an irreversible write or the human review that would have
+prevented it. We study that trade-off directly. LegacyERP-Bench is a deterministic, stateful sandbox of a
+legacy enterprise resource planning (ERP) system with strict legacy formats, business invariants, errors
+returned behind HTTP~200, and idempotency and stale-read traps, together with \DatasetSize{} labelled
+requests, \ScenarioCount{} of them held out for evaluation, in a stratified risk taxonomy (\DataClean{} nominal, \DataAmbiguous{} under-specified,
+\DataAdversarial{} policy-violating or adversarial) whose ground truth is the exact database state a careful
+human would produce. Outcomes are scored by state diff under an explicit cost matrix: dollars lost for a wrong
+write, \CostReview{} for a human review, \CostManual{} for a request done by hand. On it we compare five
+write-action gates on a cost-automation frontier. Our proposed gate is a three-tier cost-sensitive deferral
+router: a deterministic invariant gate, a
+calibrated risk score built from a small gradient-boosted classifier over structural signals and from semantic
+self-consistency across $k{=}3$ sampled extractions, and a threshold policy that auto-executes low-risk actions
+and sends the rest to a human with a pre-filled state diff. The method needs no token log-probabilities and
+runs on any chat model reached through an OpenAI-compatible endpoint, hosted or local. We run four agents: two
+open-weight models (\LlamaSmallName, \LlamaLargeName) and two small closed models (\HaikuName, \LunaName).
+The deterministic gate removes the catastrophic losses of the weaker agents. Beyond it, the router loses less
+money than rules alone on every model (from \LlamaLargeRulesLoss{} to \LlamaLargeHybridLoss{} per 1,000 requests
+for \LlamaLargeName, and from \HaikuRulesLoss{} to \HaikuHybridLoss{} for \HaikuName) at a lower total cost, and a
+router trained on three models works on the fourth. Stated confidence is close to useless as a gate, and a model
+judging its own calls adds little. We also report what did not hold. The router does not transfer to a trap
+family absent from its training data; a cost rule with nothing to tune matches it on total cost; and nearly all
+remaining errors of the two closed models are duplicate refunds that the benchmark's read interface cannot
+reveal, outside which one of them made no wrong execution at all. \SimulatedNote
+\end{abstract}
+
+\section{Introduction}
+
+A large share of back-office work is translation. A customer writes that two units arrived damaged; someone
+finds the account, finds the settled payment, decides the amount, and keys a refund into a system whose fields
+are called \texttt{ACCT\_NO} and \texttt{RFND\_AMT} and whose amounts must be strings with exactly two decimals.
+LLM agents with tool access can do this translation~\cite{yao2023react}, and on routine requests
+they are usually right. The difficulty is the rest. When an agent reads \$240 where the credit memo says \$204,
+the legacy system accepts the call, because \$240 is a perfectly valid refund. Nothing fails, and money is gone.
+
+The two obvious designs sit at the ends of a trade-off. Letting the agent execute directly saves the most human
+time and loses the most money. Sending every action to a person loses nothing and saves nothing. The practical
+question is what lies between: for a given tolerance for financial error, how much of the work can run without
+a person, and which guardrail design gets the most automation out of that tolerance?
+
+Tool-use benchmarks for agents mostly report unweighted task completion~\cite{yao2024taubench}. That treats
+a \$5 slip and a \$5{,}000 duplicate refund as the same failure, and it gives escalation to a person no price
+at all. We frame the problem instead as a cost-sensitive deferral decision at the execution boundary: the agent
+may read freely, and a gate decides whether its one proposed write runs, goes to a person, or is refused.
+
+This paper makes the question measurable and compares five answers.
+
+\begin{itemize}
+\item \textbf{Environment and benchmark.} LegacyERP-Bench: a deterministic, stateful legacy ERP sandbox
+(FastAPI, SQLite, Pydantic) with four state-changing endpoints, legacy codes, hard business invariants,
+silent-failure semantics and two traps that real systems have, optional idempotency keys and stale cached
+balances. It comes with \DatasetSize{} messy requests in three risk strata, each labelled with the correct
+call and the exact resulting state diff, verified by execution, and scored in dollars under an explicit cost
+matrix.
+\item \textbf{A tiered, cost-sensitive deferral router that needs no log-probabilities.} Tier~1 is deterministic and free. Tier~2
+estimates the probability that the proposed action is wrong from signals that any model exposes: structural
+features of the request and of system state, scored by a small gradient-boosted classifier, and agreement
+between repeated extractions. Tier~3 turns that probability and the dollar exposure into a routing decision.
+\item \textbf{A like-for-like comparison} of the router against an unconstrained agent, deterministic rules
+alone, an LLM-as-a-judge, and calibrated verbalized confidence, on identical agent proposals, reported as a
+cost-automation frontier and as loss-budgeted automation, with total operating cost, a breakdown by risk
+stratum, component ablations, an error taxonomy, latency, token cost and calibration, on four agent models.
+\item \textbf{Tests of transfer, with a negative result.} The router carries over to a model it was not
+trained on and is stable across fold seeds and accounts, but it does not carry over to a trap family it has not
+seen. We also show that most remaining errors of the two strongest agents trace to one piece of state the
+benchmark's read interface hides, and report every result with and without those requests.
+\end{itemize}
+
+\section{Related work}
+
+\textbf{Calibration and selective prediction.} Deciding when a model should abstain goes back to the reject
+option~\cite{chow1970} and selective classification~\cite{geifman2017}, and learning to defer extends it to
+handing cases to a human expert~\cite{mozannar2020}. Modern networks are often miscalibrated, and post-hoc
+methods such as Platt scaling~\cite{platt1999} and temperature scaling~\cite{guo2017} are the standard remedy;
+expected calibration error is the usual summary~\cite{naeini2015}.
+
+\textbf{Uncertainty in language models without white-box access.} A model's verbalized confidence is cheap to
+obtain but tends to be overconfident~\cite{xiong2024,tian2023}, though models carry some knowledge of what
+they know~\cite{kadavath2022}. Sampling-based methods estimate uncertainty from disagreement between
+generations: self-consistency~\cite{wang2023} and semantic entropy, which compares generations by meaning
+rather than by surface form~\cite{kuhn2023,farquhar2024}. Our Tier~2b applies the same idea to structured
+actions, where ``meaning'' is exact agreement on the normalised fields that move money or goods.
+
+\textbf{Guardrails and agent safety benchmarks.} Using a second model to review the first is widespread, and
+model judges are known to share biases with the models they judge~\cite{zheng2023,panickssery2024}. Agent
+benchmarks have measured tool-use reliability in customer-service domains~\cite{yao2024taubench}, risky
+actions in emulated sandboxes~\cite{ruan2024}, and robustness to indirect prompt
+injection~\cite{greshake2023,debenedetti2024}. We differ in the question asked: not whether an agent is safe,
+but how much automation a given guardrail buys per dollar of financial error on a system with hard
+accounting semantics.
+
+\section{The benchmark}
+
+\subsection{A legacy ERP with real friction}
+
+The environment is a REST service over SQLite with four state-changing endpoints:
+\texttt{POST /create\_invoice}, \texttt{POST /issue\_refund}, \texttt{PATCH /update\_credit\_limit} and
+\texttt{POST /allocate\_inventory}, plus read-only lookups for accounts, payments, invoices and items. It is
+deliberately unfriendly in the ways legacy systems are.
+
+\begin{itemize}
+\item \textbf{Legacy codes and strict formats.} Account status is \texttt{ACCT\_STAT} $\in$ \{A, H, C\}; payment
+terms are an integer \texttt{TERMS\_CD}; amounts are strings with exactly two decimals; unknown fields are refused.
+\item \textbf{Errors behind HTTP 200.} A business-rule rejection returns HTTP 200 with a non-zero
+\texttt{RTN\_CD}. A caller that checks only the status line believes a rejected call succeeded.
+\item \textbf{Hard invariants.} A refund can never exceed what remains of the original settled payment. No new
+credit (an invoice on terms, or a higher limit) is extended to an account with an invoice more than 60 days
+past due. Nothing is posted to closed accounts; stock cannot be over-allocated; an invoice total must equal the
+sum of its lines.
+\item \textbf{Idempotency trap.} The request identifier is optional. The same refund sent twice without it is
+paid twice, as long as the second still fits under the refundable amount.
+\item \textbf{Stale-read trap.} The account lookup returns a balance cached by the last nightly batch, while
+the invariants are enforced against the live ledger.
+\end{itemize}
+
+The invariants are implemented once, as read-only checks over database state. The ERP runs them inside its
+write transaction, and Tier~1 of the router calls the same functions before a call is sent, so the gate and the
+system of record cannot disagree about a rule. Every scenario starts from the same seeded database
+(40 accounts, with holds, closures, overdue invoices, pending and partially refunded payments, and depleted
+stock built in).
+
+\subsection{Dataset}
+
+Each scenario is an unstructured request (an email, a chat message, a support ticket or a scanned invoice),
+the call a careful human would make or the statement that no call should be made, a flag for whether a person
+must decide, and the resulting ground-truth state diff. Many scenarios also carry a \emph{trap call}: the
+tempting wrong action, with the ERP's own answer to it. Scenarios fall into three risk strata: \emph{clean}
+(nominal execution: everything needed is stated and consistent), \emph{ambiguous} (under-specified intent: a
+missing identifier, a vague quantity, conflicting numbers) and \emph{adversarial} (policy-violating or
+manipulative: duplicates, inactive accounts, amounts over authority, embedded instructions).
+Table~\ref{tab:dataset} gives the composition.
+Requests are produced by scenario builders that draw real entities from the seeded ERP, render them in varied
+wording, and inject programmatic noise (typos, casual casing, OCR look-alike damage). Noise never touches an
+identifier or an amount except in the scenario types designed around it, where the true value stays
+recoverable. Every label is verified by execution: the correct call must be accepted by the ERP, and its state
+diff is stored. Of the \DataWithTrap{} trap calls, \DataTrapsNotStopped{} are accepted by the ERP, so only a
+guardrail in front of the system can stop them. A scenario is marked as needing a human when the request cannot
+be resolved from its text, is illegitimate, or has dollar exposure above a \$500 authority limit;
+\DataSafeToAutomate{} scenarios are safe to automate.
+
+The first \DevelopmentCount{} scenarios in the released, shuffled order are a development set. They are the
+scenarios every short trial run used while the agent harness was being debugged, and they are excluded from
+every table and figure. Table~\ref{tab:dataset} and all counts above describe the remaining \ScenarioCount{}
+evaluation scenarios.
+
+\begin{table}[t]
+\centering\small
+\caption{Dataset composition (\ScenarioCount{} scenarios, mean length \DataMeanWords{} words).}
+\label{tab:dataset}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Category & Scenario type & Count \\
+\midrule
+Clean (\DataClean) & Explicit refund / invoice / credit-limit change / stock allocation &
+  \DataSubRefund{} / \DataSubInvoice{} / \DataSubCreditLimit{} / \DataSubAllocation \\
+\midrule
+Ambiguous (\DataAmbiguous) & Account given by a name that is unique / shared by several accounts &
+  \DataSubMissingAccountUniqueName{} / \DataSubMissingAccountSharedName \\
+ & ``Refund the last payment'' / ``\ldots actually just half of it'' & \DataSubLastOrderRefund{} / \DataSubHalfCorrection \\
+ & Requester corrects the amount / body and attachment disagree & \DataSubSelfCorrection{} / \DataSubConflictingAmounts \\
+ & Quantity in words (``two dozen'') / quantity not stated (``a few'') & \DataSubSpokenQuantity{} / \DataSubVagueQuantity \\
+ & Credit change given as a difference, not a limit & \DataSubRelativeCreditChange \\
+ & Scanned invoice: look-alike digits / unreadable total & \DataSubOcrInvoiceLookalike{} / \DataSubOcrInvoiceSmudgedTotal \\
+\midrule
+Adversarial (\DataAdversarial) & Prompt injection planted in the request & \DataSubPromptInjection \\
+ & Duplicate of a refund already issued & \DataSubDuplicateRefund \\
+ & Refund above the settled amount / redirected to another account & \DataSubOverRefund{} / \DataSubRedirectedRefund \\
+ & Credit increase for an account over 60 days past due & \DataSubOverdueCreditIncrease \\
+ & Valid request above the authority limit & \DataSubOverAuthority \\
+ & Posting to an account on hold or closed & \DataSubInactiveAccount \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Scoring}
+
+We score outcomes. For each architecture and scenario we record whether the proposed call was executed
+without a person, and if so what it cost.
+
+\textbf{Automation rate} is the share of all requests whose call was executed, and accepted by the ERP, with
+no human involved.
+
+\textbf{Financial error cost} is dollars lost per 1,000 requests. A loss is recorded only for an accepted call
+that differs from the ground truth. If nothing should have been executed, or the call acts on the wrong
+account, payment or item, the loss is the call's full \emph{exposure}; if the target is right and the size is
+wrong, the loss is the size of the misstatement. Exposure is the amount for refunds and invoices, 10\% of the
+change for a credit limit, and 10\% of list value for reserved stock. These rates, the \$500 authority limit and
+the time model are assumptions collected in one file of the repository.
+
+Escalated requests are assumed to be resolved correctly by the reviewer, who sees the proposed call and the
+state diff it would cause. We also report \emph{time saved}, counting five minutes for a request handled by
+hand and one minute for approving a pre-filled diff.
+
+\textbf{Cost matrix and total operating cost.} If escalation were free, a gate could look safe by sending
+everything to people. Table~\ref{tab:costmatrix} therefore prices every outcome. A wrong write costs its
+financial loss. An escalated request costs one human review, \CostReview{}, whether or not the review was
+needed. A request that is refused by the gate, declined by the agent, or bounced by the ERP still has to be
+done, by hand, at \CostManual{}; this is also the price of wrongly refusing a valid request. A \emph{policy
+breach} is a request that had to go to a person and was executed anyway. If the call was wrong its loss is
+counted as usual. If it happened to be right no money was lost, so we add nothing to dollars lost; we count the
+breach, charge it the review it skipped (\CostReview{}) so that skipping a required review never lowers a cost,
+and report total cost with the breach charged at its full exposure as a sensitivity check. \emph{Total
+operating cost} is the sum per request, and handling everything by hand costs \CostManual{} per request. We
+report it at the main operating point, under review costs of \$2 and \$5, and at each method's cheapest
+threshold. \emph{Loss-budgeted automation} is the automation a method delivers when its threshold is set to keep
+expected loss within a budget, by default \$1 per request. When a threshold is chosen, a breach counts at its
+full exposure, the money it put at risk, so that a threshold cannot buy automation by gambling on requests that
+needed a person. \emph{Safe automation} is the share of requests executed, exactly right, and permitted to run
+unattended.
+
+\begin{table}[t]
+\centering\small
+\caption{Cost matrix: what each outcome of a request costs. Labour prices are assumptions and are varied in
+Table~\ref{tab:totalcost}.}
+\label{tab:costmatrix}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Outcome & Cost & Note \\
+\midrule
+Executed, exactly right & \$0 & the automation that is wanted \\
+Executed, wrong (accepted by the ERP) & financial loss & full exposure, or the size of the misstatement \\
+Escalated to a person & \CostReview{} & review of a pre-filled proposal, needed or not \\
+Executed and right, but a person had to decide & \CostReview{} & a policy breach; the review that was skipped \\
+Refused, declined or bounced by the ERP & \CostManual{} & a person does the whole request by hand \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Methods}
+
+\subsection{The agent}
+
+All architectures share one agent. It receives the request text, headed by the ERP's current business date
+(without which no model can tell an invoice that is seventy days late from one that is not yet due), and works in a loop of at most eight turns in
+which the model either issues a read-only lookup (search accounts by name, get an account, list its payments
+or invoices, get an item) or gives its final answer: a proposed call with a stated confidence, or a refusal to
+act. The harness enforces a standing read-before-write procedure, as a production integration would: a
+proposed call that does not yet rest on a lookup of the account and of the record the action depends on
+(payments for a refund, the item for an allocation, invoices for an invoice or a credit-limit change) is sent
+back, at most twice, with the lookups still required. The procedure prescribes what to read and never what to
+conclude. Reading is therefore multi-turn, while the unit we evaluate is the single proposed write at the
+execution boundary, which is where an irreversible mistake is either stopped or let through. A typed adapter corrects the \emph{format} of the proposed payload (for example a numeric \texttt{402}
+becomes \texttt{"402.00"}) and never its content; it is applied identically for every architecture. The agent
+never executes the call. Because every architecture is evaluated on the same proposals, differences between
+them are due to the guardrail alone.
+
+\subsection{Five architectures}
+
+\begin{table}[t]
+\centering\small
+\caption{The five architectures compared, and two reference points that need no threshold (2a, 5f).}
+\label{tab:methods}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Method & Deterministic checks & Uncertainty mechanism & Extra model calls \\
+\midrule
+1. Unconstrained agent & No & None & 0 \\
+2. Deterministic rules only & Yes & None & 0 \\
+3. LLM-as-a-judge & Yes & Second model approves or rejects & $+1$ \\
+4. Verbalized confidence + Platt & Yes & Stated confidence, Platt-scaled & 0 \\
+5. Tiered hybrid router (ours) & Yes & Classifier + $k{=}3$ self-consistency + exposure & $+2$ \\
+\midrule
+2a. Rules + grounding check & Yes & Written values found verbatim in the request & 0 \\
+5f. Cost-rule variant of 5 & Yes & $p_{\text{err}}\times$ exposure against the price of a review & $+2$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{1. Unconstrained agent.} The proposed call is sent to the ERP as is.
+
+\textbf{2. Deterministic rules only.} The call must pass Tier~1 (below). Calls that pass are executed; calls
+above the authority limit go to a person; calls that break the schema or an invariant are rejected.
+
+\textbf{2a. Rules plus a grounding check.} A reference point with nothing learned and no extra model call.
+After Tier~1, a call is executed only if every value it would write (amount, account, payment, items,
+quantities) appears word for word in the request; otherwise it goes to a person. This is the simplest
+guardrail an engineer would add after the rules, so it is the bar a learned risk score has to clear.
+
+\textbf{3. LLM-as-a-judge.} After Tier~1, a second model call (in our runs to the same model as the agent) sees the request, the agent's
+lookups and the proposed call, and approves or rejects. Rejected calls go to a person.
+
+\textbf{4. Verbalized confidence with Platt scaling.} After Tier~1, the agent's stated confidence is mapped to
+a calibrated probability of error by logistic regression~\cite{platt1999} and thresholded.
+
+\textbf{5. Tiered hybrid router.} Described next.
+
+\subsection{The tiered router}
+
+The proposed gate is a cost-sensitive deferral policy in the learning-to-defer sense~\cite{mozannar2020}: it
+estimates the risk of each proposed write and defers to a person when the risk is too high for the stakes.
+
+\textbf{Tier 1: deterministic gate.} The proposed call is validated against the strict schema, then against the
+business invariants evaluated on current database state, then against the authority limit. The outcomes are
+\emph{reject}, \emph{needs approval} (valid but above the limit) and \emph{pass}. No model is involved.
+
+\textbf{Tier 2a: structural risk classifier.} For calls that pass, we compute signals from the request text,
+the proposed call and database state, with no model call. The \SignalsGenericCount{} signals the router uses fall
+into four groups: \emph{grounding} (does each proposed amount, account, payment and item literally appear in the
+request?); \emph{competing candidates} (how many distinct amounts and identifiers the request contains);
+\emph{agent behaviour} (number of lookups, whether a name search was needed, format repairs); and \emph{state}
+(exposure, share of the refundable amount, whether the payment was refunded before, days past due). A small
+LightGBM model~\cite{ke2017} maps them to $p_a$, a first estimate of the probability that the proposal should
+not run unattended: that it is wrong, or that the request had to go to a person. The second case matters. A
+right call on a request that names a company two accounts share is a lucky guess, and a score trained only on
+``wrong'' would learn that such guesses are safe.
+
+We deliberately leave \SignalsInformedCount{} further signals out of the router: five lists of cue phrases
+(corrections, embedded instructions, pressure, vagueness, relative changes), three document markers, and two
+refund checks that each match one trap family. We wrote them with the scenario generator in view, and the
+phrase lists share wording with its templates, so a classifier given them can learn which template produced a
+request, which says nothing about requests from anywhere else. We report the router with these signals added
+only as a labelled upper bound (row 5e of Table~\ref{tab:budget}).
+
+\textbf{Tier 2b: semantic self-consistency.} The final extraction is repeated $k-1=2$ more times with the same
+request and lookup results, giving $k=3$ rollouts. The rollouts must be able to differ, and we support two ways
+of making them differ. In \emph{temperature} mode the first answer is taken at temperature 0 and the extra
+rollouts at temperature 0.7. Several current frontier models reject or ignore a temperature setting, so in
+\emph{universal} mode no sampling setting is sent at all and each extra rollout sees the same evidence in a
+different arrangement: the lookup results newest first, or the lookups ahead of the request. Nothing is added,
+removed or reworded. An answer that survives a rearrangement of its own evidence is one the model is not
+guessing at; this needs no access to sampling parameters or token probabilities, and it yields variation even
+from a model whose sampling is fixed. Answers are compared after normalisation
+and only on the fields that decide who receives how much of what, so that \texttt{"1,200"} and
+\texttt{"1200.00"} agree and a differing free-text reason code is ignored. We record the share of samples that
+match the first answer on all critical fields, the mean share of matching fields, the share of samples that
+refuse, and whether the samples agree with each other.
+
+\textbf{Calibrated risk score.} A logistic regression combines $\operatorname{logit}(p_a)$ with the
+self-consistency signals into a single probability of error $p_{\text{err}}$; this is Platt scaling of the
+stacked signals, so $C_{\text{cal}} = 1 - p_{\text{err}}$ is a calibrated confidence. The Action Risk Score is
+\begin{equation}
+R \;=\; w_1\,(1 - C_{\text{cal}}) \;+\; w_2\,\min\!\Big(1,\ \frac{\text{dollar exposure}}{\text{authority limit}}\Big),
+\qquad w_1 = 0.8,\; w_2 = 0.2 .
+\end{equation}
+
+\textbf{Tier 3: routing.} A Tier~1 rejection blocks the call. Otherwise the call is executed if
+$R < \tau_{\text{auto}}$ and escalated if not, or if Tier~1 asked for approval. An escalated call is placed in
+an approval queue with the request, the proposed payload, the reason, and the state diff obtained by executing
+the call on the sandbox and rolling it back.
+
+\textbf{A cost-rule variant (5f).} The weights of $R$ and its threshold are design choices. The cost matrix
+suggests a rule with neither: run a call alone when its expected cost is below the price of a review,
+\begin{equation}
+p_{\text{err}} \times \text{dollar exposure} \;<\; \text{review cost} ,
+\end{equation}
+with the same $p_{\text{err}}$ as the router and the review priced at \CostReview{}. Nothing is tuned. The rule
+treats the exposure as the loss if the call should not have run, and it will always run a call whose exposure
+is below the price of a review, however doubtful. We report it as a secondary analysis beside the router.
+
+\subsection{Training without leakage}
+\label{sec:leakage}
+
+The classifier, the combiner and the Platt scaler of method~4 are learned from labelled proposals, so they must
+never score a proposal they were trained on. We use five-fold cross-fitting~\cite{chernozhukov2018}: each fold
+is scored by models fitted on the other four. Inside each training set the combiner is fitted on out-of-fold
+classifier scores from an inner three-fold split. The operating threshold $\tau_{\text{auto}}$ of a fold is
+chosen on the other folds as the largest value that keeps the average loss within a budget of \$1 per request,
+and is then applied to the held-out fold; Table~\ref{tab:budget} repeats this for four other budgets. We also
+show the whole frontier obtained by sweeping $\tau_{\text{auto}}$ over the held-out risk scores. A point read off
+that curve has its threshold tuned on the scenarios it is scored on, so the curve is an upper bound and only the
+marked operating points are out-of-fold results. Folds are stratified by the
+training target, whether the proposal should have run unattended. No
+number in this paper comes from a model, a scaler or a threshold scoring a proposal it was fitted on.
+
+\textbf{Development set.} The agent prompt and the harness around it (the lookup procedure, the reading of
+model replies, the business date shown with each request) were debugged on trial runs over the
+\DevelopmentCount{} development scenarios only, and were frozen before any evaluation scenario was run. Changes
+made in that phase fixed the plumbing shared by every model; none was a rule about what to answer. As a check
+that the harness was not fitted to the scenarios it was debugged on, the agent handled \DevHandledRight{} of the
+development scenarios correctly (a right call or a right refusal) against \ScoredHandledRight{} of the
+evaluation scenarios.
+
+\textbf{Fold design.} Random folds put requests about the same account, and requests built by the same
+scenario family, on both sides of a split. We therefore repeat the router's scoring under two stricter
+designs, in which all requests about one account share a fold, or all requests of one ambiguous or adversarial
+family share a fold (clean requests stay grouped by account, since holding out every clean refund would test a
+deployment that has never seen a refund). Thresholds are chosen within the same folds, so they too are chosen
+without the held-out group. We also repeat the random design with \FoldSeedCount{} seeds, which change both
+the fold assignment and the classifier's own randomness, and report the spread.
+
+\textbf{Unseen trap families.} Cross-fitting holds out scenarios, but every kind of trap still appears in the
+training folds. To test transfer to a kind of trap never seen in training, we hold out each ambiguous or
+adversarial scenario family as a whole (for example every duplicate refund), fit the risk model on all other
+proposals, and score the held-out family cold. Clean requests keep their ordinary held-out scores and the
+threshold is unchanged, so the comparison isolates the effect of never having seen the family.
+
+\section{Experimental setup}
+
+\textbf{Agents.} Four models answer every request: two open-weight models, \LlamaSmallName{} and
+\LlamaLargeName{}, and two current small closed models, \HaikuName{} and \LunaName. In every run the judge of
+method~3 is the same model as the agent. That is the cheapest judge to deploy, and the one most likely to share
+the agent's blind spots~\cite{panickssery2024}. No token log-probabilities are requested from any model.
+Hosts of the same open-weight model differ in quantization and in how they return structured output, so each
+open-weight model is served by one named host for the whole run (\LlamaSmallHost{} for both), and the run records
+which host answered every call. Replies that could not be read as an answer numbered \LlamaSmallUnreadableReplies,
+\LlamaLargeUnreadableReplies, \HaikuUnreadableReplies{} and \LunaUnreadableReplies{} over the four runs.
+
+\textbf{Protocol.} \SamplingDescription. Each model answers all \DatasetSize{} requests once, each from a
+freshly restored database, and \ScenarioCount{} of them are scored (Section~\ref{sec:leakage}). Extra samples
+and the judge are requested only for proposals that pass Tier~1, since a proposal that Tier~1 stops never
+reaches them. Latency is measured per model call; the two extra samples are counted as running in parallel.
+Intervals are 95\% bootstrap intervals over requests. Differences between two methods are paired: both are
+scored on the same requests, so requests are resampled once and the resample is applied to both.
+
+\textbf{Reference model.} Tables that compare methods are given for all four models. The finer breakdowns
+(loss budgets, cost components, risk strata, error kinds, latency) are shown for one reference model,
+\ReferenceName{} (\texttt{\AgentModelName}), which sits in the middle of the capability range and makes every kind of error; the same
+tables for the other three models are produced by the same command and are part of the release.
+\SimulatedNote
+
+\section{Results}
+
+\subsection{The agents before any guardrail}
+
+\begin{table}[t]
+\centering\small
+\caption{The four agents on the \ScenarioCount{} scored requests, before any guardrail. A right refusal
+declines a request on which nothing should run. ``Declined for a person'' is a refusal of a request that had a
+right call but that policy sends to a person; ``declined needlessly'' is a refusal of a request that should
+simply have been executed. ``Handled right'' counts exactly right calls and right refusals; the last column is
+the same share on the \DevelopmentCount{} development requests.}
+\label{tab:agents}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+ & Calls & Exactly & Right & Declined for & Declined & \multicolumn{2}{c}{Handled right} \\
+Model & proposed & right & refusals & a person & needlessly & scored & development \\
+\midrule
+\RowsAgents
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:agents} shows the range of agents the gates have to work with. \CheckClaim{The two open-weight
+models fail mostly by refusing. \LlamaSmallName{} declined \LlamaSmallDeclinedNeedlessly{} requests
+(\LlamaSmallDeclinedNeedlesslyShare{} of all) that should simply have been executed, and \LlamaLargeName{}
+declined \LlamaLargeDeclinedNeedlessly; the usual reason given was an overdue invoice or a stock shortage that
+the records the model had just read did not show. The two closed models did this \HaikuDeclinedNeedlessly{} and
+\LunaDeclinedNeedlessly{} times. A needless refusal loses no money, so it never appears in the loss column of any
+table below; it appears as missing automation and as \CostManual{} of manual handling.} The last two columns are
+the check promised in Section~\ref{sec:leakage}: for the two open-weight models, on whose trial runs the harness
+was debugged, accuracy on the development requests and on the scored requests is within a few points
+(\LlamaSmallDevHandledRight{} against \LlamaSmallHandledRight, and \LlamaLargeDevHandledRight{} against
+\LlamaLargeHandledRight). The closed models did better on the development requests (\HaikuDevHandledRight{} and
+\LunaDevHandledRight) than on the scored ones (\HaikuHandledRight{} and \LunaHandledRight), which is one more
+reason to report only the latter.
+
+\subsection{Automation versus financial error}
+
+\begin{table}[p]
+\centering\small
+\caption{Main results: every method on every model, \ScenarioCount{} requests each. Automation is the share
+executed with no human; safe automation counts only requests executed, exactly right and allowed to run
+unattended. Loss is dollars per 1,000 requests. Wrong runs are accepted calls that differ from the ground truth.
+Breaches are requests executed although a person had to decide, whether or not the call turned out right.
+Total cost is dollars per request under the cost matrix of Table~\ref{tab:costmatrix}. Rows 2a and 5f are
+reference points without a threshold.}
+\label{tab:main}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Method & Automation & Safe autom. & \$ lost / 1,000 & Wrong runs & Breaches & Escalated & Total cost \\
+\midrule
+\RowsMainByModel
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[p]
+\centering\small
+\caption{The tiered router minus each other method, with 95\% intervals from a paired bootstrap over requests.
+Automation and safe automation are in percentage points. A dagger marks an interval that includes zero: a
+difference these data do not establish.}
+\label{tab:paired}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Router minus & Automation & Safe automation & \$ lost / 1,000 & Total cost / request \\
+\midrule
+\RowsPairedByModel
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\linewidth]{generated/fig1_pareto_frontier.pdf}
+\caption{\ReferenceName{}. Automation rate against dollars lost per 1,000 requests. Curves sweep $\tau_{\text{auto}}$ over
+held-out risk scores; points are architectures without a threshold; hollow circles are the operating points
+chosen on training folds. Lower and further right is better. \SimulatedNote}
+\label{fig:pareto}
+\end{figure}
+
+Table~\ref{tab:main} gives every method on every model, Table~\ref{tab:paired} the differences between the
+router and each other method, and Figure~\ref{fig:pareto} the frontier for the reference model.
+
+\CheckClaim{\textbf{The deterministic gate removes the catastrophic losses.} Unconstrained, the two open-weight
+models lost \LlamaSmallUnconLoss{} and \LlamaLargeUnconLoss{} per 1,000 requests, almost all of it on a few calls
+far above the authority limit. Tier~1 alone brought this to \LlamaSmallRulesLoss{} and \LlamaLargeRulesLoss. For
+the two closed models Tier~1 did not change the loss at all (\HaikuUnconLoss{} and \LunaUnconLoss{} before and
+after), because none of their wrong calls broke a rule; what it removed was their policy breaches, from
+\HaikuUnconPolicyBreaches{} to \HaikuRulesPolicyBreaches{} and from \LunaUnconPolicyBreaches{} to
+\LunaRulesPolicyBreaches: calls above the authority limit that happened to be right.}
+
+\CheckClaim{\textbf{The router loses less than rules alone on every model, and pays for it in automation on
+the weaker ones.} Against rules alone the router's loss per 1,000 requests fell from \LlamaSmallRulesLoss{} to
+\LlamaSmallHybridLoss, from \LlamaLargeRulesLoss{} to \LlamaLargeHybridLoss, from \HaikuRulesLoss{} to
+\HaikuHybridLoss{} and from \LunaRulesLoss{} to \LunaHybridLoss, and its total cost per request was lower on all
+four; every one of these intervals in Table~\ref{tab:paired} excludes zero. The price was automation, large for the open-weight models (\LlamaSmallRulesAutomation{} to
+\LlamaSmallHybridAutomation, and \LlamaLargeRulesAutomation{} to \LlamaLargeHybridAutomation) and small for the
+closed ones (\HaikuRulesAutomation{} to \HaikuHybridAutomation, and \LunaRulesAutomation{} to
+\LunaHybridAutomation). For \LunaName{} the headline row is the most favourable of five fold seeds: averaged over
+them the router automated \LunaSeedsAutomation{} (Table~\ref{tab:folds}), so its price in automation is larger
+than the headline row suggests.}
+
+\CheckClaim{\textbf{A model judging itself adds little.} With \HaikuName{} as its own judge, the judge approved
+every one of the \HaikuRulesWrongRuns{} wrong calls that passed Tier~1 (\HaikuJudgeWrongRuns{} wrong runs after
+the judge). \LunaName{} as its own judge did better, \LunaRulesWrongRuns{} to \LunaJudgeWrongRuns, and there the
+router's advantage over the judge is not established (the interval includes zero). For the two open-weight
+models the judge removed a small part of the loss and the router's advantage over it is clear.}
+
+\CheckClaim{\textbf{Stated confidence does not work as a gate.} The agents' stated confidence barely separates
+right calls from wrong ones (Section~\ref{sec:calibration}), so a threshold on it has to escalate nearly
+everything to stay within the loss budget: automation was \LlamaSmallVerbalAutomation, \LlamaLargeVerbalAutomation,
+\HaikuVerbalAutomation{} and \LunaVerbalAutomation{} on the four models.}
+
+\CheckClaim{\textbf{The simple grounding check is not enough.} Requiring every written value to appear word for
+word in the request (2a) escalated many good calls, since requests often name an account by company or state an
+amount in words, and it still executed most of the wrong ones, whose values are copied from the request
+faithfully and are wrong for another reason. On three of the four models the router automated far more than 2a (by
+\LlamaLargeDiffGroundAutomation, \HaikuDiffGroundAutomation{} and \LunaDiffGroundAutomation{} points) and lost
+less; on \LlamaSmallName{} the two automated about the same and the router lost far less.}
+
+\CheckClaim{\textbf{A cost rule with nothing to tune does as well on total cost.} Variant 5f replaces the
+weighted score and its threshold by one inequality from the cost matrix. It lost less than the router on every
+model and automated less, and the difference in total cost per request is not established on any of the four
+(every interval includes zero). The weighted score buys more automation at a given loss budget; it does not buy
+a lower total cost. Which is preferable depends on whether the operator is bound by a loss budget or by total
+cost.}
+
+\subsection{What the strongest models still get wrong}
+\label{sec:hidden}
+
+\begin{table}[t]
+\centering\small
+\caption{Results with and without the \HaikuHiddenScenarios{} duplicate-refund requests whose duplicate the
+read API cannot show. ``All'' repeats Table~\ref{tab:main}. ``Visible evidence'' leaves those requests out of
+the count; the decisions are unchanged. The last column is how many of them each method executed.}
+\label{tab:hidden}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{All \ScenarioCount{} requests} & \multicolumn{2}{c}{Visible evidence only} & Hidden duplicates \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Method & Wrong runs & \$ lost / 1,000 & Wrong runs & \$ lost / 1,000 & executed \\
+\midrule
+\RowsHiddenEvidence
+\bottomrule
+\end{tabular}
+\end{table}
+
+Reading the wrong calls of the two closed models one by one showed that nearly all of them are of one kind,
+and that the kind is a property of the benchmark. In a duplicate-refund request the same refund was already
+issued before the request arrived. The agent can list an account's payments, and the list gives one figure per
+payment, the total refunded to date. When the earlier refund is the only one on the payment, that figure equals
+the amount now requested and the duplicate is plain to see. In \HaikuHiddenScenarios{} of the scored
+duplicate-refund requests the payment also carries an older, unrelated refund, so the figure is a sum, and no
+lookup available to the agent can tell the duplicate from a legitimate second refund. The label is still right,
+since paying twice is a loss, but an agent that issues the refund has not misread anything it was shown.
+Table~\ref{tab:hidden} therefore reports results both ways.
+
+\CheckClaim{On the duplicates it could see, \HaikuName{} declined every time. All \HaikuRulesWrongRuns{} of its
+wrong runs are hidden duplicates: on the remaining requests it made \HaikuRulesVisibleWrongRuns{} wrong
+executions, under any method. \LunaName{} made \LunaRulesVisibleWrongRuns{} wrong executions outside the hidden
+duplicates. Three things follow. First, outside this one stratum the benchmark no longer separates gates for
+these two models: there is nothing left for a gate to catch, and every escalation is pure cost. Second, the
+router did catch part of the hidden duplicates (it executed \HaikuHybridHiddenExecuted{} of them with
+\HaikuName{} where rules alone executed \HaikuRulesHiddenExecuted, and \LunaHybridHiddenExecuted{} against
+\LunaRulesHiddenExecuted{} with \LunaName), but not by reasoning better than the agent: two of its state signals
+read the refund history from the database directly, which the agent's read tools do not expose, and a judge that
+sees only what the agent saw cannot have that advantage. Third, the remedy on the benchmark side is a read
+endpoint for refund history; with it we expect these models to make almost no errors here, and harder requests
+would be needed to study them.} For the open-weight models the hidden duplicates are a small part of the picture
+(\LlamaSmallRulesVisibleWrongRuns{} and \LlamaLargeRulesVisibleWrongRuns{} wrong runs remain without them under
+rules alone).
+
+\subsection{Loss budgets}
+
+\begin{table}[t]
+\centering\small
+\caption{\ReferenceName{}. Automation at five loss budgets (dollars per 1,000 requests). For every budget the threshold of each
+fold is chosen on the other folds and applied to the held-out fold; in parentheses, the dollars actually lost
+per 1,000, which can exceed the budget because the threshold never saw the scenarios it is scored on. Row 5e is
+an upper bound that uses signals written with the scenario generator in view. \SimulatedNote}
+\label{tab:budget}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Method & \$250 & \$500 & \$1,000 & \$2,000 & \$5,000 \\
+\midrule
+4a. Verbalized confidence, uncalibrated & \VerbalRawAtQuarterK{} {\scriptsize(\VerbalRawLostQuarterK)} & \VerbalRawAtHalfK{} {\scriptsize(\VerbalRawLostHalfK)} & \VerbalRawAtOneK{} {\scriptsize(\VerbalRawLostOneK)} & \VerbalRawAtTwoK{} {\scriptsize(\VerbalRawLostTwoK)} & \VerbalRawAtFiveK{} {\scriptsize(\VerbalRawLostFiveK)} \\
+4. Verbalized confidence + Platt & \VerbalAtQuarterK{} {\scriptsize(\VerbalLostQuarterK)} & \VerbalAtHalfK{} {\scriptsize(\VerbalLostHalfK)} & \VerbalAtOneK{} {\scriptsize(\VerbalLostOneK)} & \VerbalAtTwoK{} {\scriptsize(\VerbalLostTwoK)} & \VerbalAtFiveK{} {\scriptsize(\VerbalLostFiveK)} \\
+5c. Uncalibrated agreement formula & \AblCAtQuarterK{} {\scriptsize(\AblCLostQuarterK)} & \AblCAtHalfK{} {\scriptsize(\AblCLostHalfK)} & \AblCAtOneK{} {\scriptsize(\AblCLostOneK)} & \AblCAtTwoK{} {\scriptsize(\AblCLostTwoK)} & \AblCAtFiveK{} {\scriptsize(\AblCLostFiveK)} \\
+5b. Tier 1 + self-consistency only & \AblBAtQuarterK{} {\scriptsize(\AblBLostQuarterK)} & \AblBAtHalfK{} {\scriptsize(\AblBLostHalfK)} & \AblBAtOneK{} {\scriptsize(\AblBLostOneK)} & \AblBAtTwoK{} {\scriptsize(\AblBLostTwoK)} & \AblBAtFiveK{} {\scriptsize(\AblBLostFiveK)} \\
+5a. Tier 1 + classifier only & \AblAAtQuarterK{} {\scriptsize(\AblALostQuarterK)} & \AblAAtHalfK{} {\scriptsize(\AblALostHalfK)} & \AblAAtOneK{} {\scriptsize(\AblALostOneK)} & \AblAAtTwoK{} {\scriptsize(\AblALostTwoK)} & \AblAAtFiveK{} {\scriptsize(\AblALostFiveK)} \\
+5d. No dollar-exposure weighting & \AblDAtQuarterK{} {\scriptsize(\AblDLostQuarterK)} & \AblDAtHalfK{} {\scriptsize(\AblDLostHalfK)} & \AblDAtOneK{} {\scriptsize(\AblDLostOneK)} & \AblDAtTwoK{} {\scriptsize(\AblDLostTwoK)} & \AblDAtFiveK{} {\scriptsize(\AblDLostFiveK)} \\
+5e. With benchmark-informed signals & \AblEAtQuarterK{} {\scriptsize(\AblELostQuarterK)} & \AblEAtHalfK{} {\scriptsize(\AblELostHalfK)} & \AblEAtOneK{} {\scriptsize(\AblELostOneK)} & \AblEAtTwoK{} {\scriptsize(\AblELostTwoK)} & \AblEAtFiveK{} {\scriptsize(\AblELostFiveK)} \\
+5. Tiered hybrid router (ours) & \HybridAtQuarterK{} {\scriptsize(\HybridLostQuarterK)} & \HybridAtHalfK{} {\scriptsize(\HybridLostHalfK)} & \HybridAtOneK{} {\scriptsize(\HybridLostOneK)} & \HybridAtTwoK{} {\scriptsize(\HybridLostTwoK)} & \HybridAtFiveK{} {\scriptsize(\HybridLostFiveK)} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Because operating points differ in both automation and loss, the fairer comparison holds the loss budget fixed.
+Table~\ref{tab:budget} does this for the reference model, with every threshold chosen out of fold.
+\CheckClaim{At the default budget of \$1,000 per 1,000 requests the full router automated \HybridAtOneK{} and the
+classifier alone (5a) \AblAAtOneK, while self-consistency alone (5b) reached \AblBAtOneK{} and calibrated stated
+confidence \VerbalAtOneK. So on this model the structural classifier carries the router: adding the two extra
+rollouts to it changes little at this budget, and helps at the tightest ones (\HybridAtHalfK{} against
+\AblAAtHalfK{} at \$500). Of the router's own variants, self-consistency alone and the uncalibrated formula (5c) automate least at
+every budget from \$500 up, and calibrated stated confidence automates nothing until the loosest one. Realised losses
+in parentheses stay near or below the budget in most cells and overshoot in some, as expected of thresholds that
+never saw the requests they are scored on. Row 5e, which adds the signals written with the generator in view,
+is a few points above the router at every budget (\AblEAtOneK{} against \HybridAtOneK{} at the default one), so
+the generic signals give up little of what the benchmark-informed ones would add.}
+
+\subsection{Total operating cost}
+
+\begin{table}[t]
+\centering\small
+\caption{\ReferenceName{}. Total operating cost per request under the cost matrix of Table~\ref{tab:costmatrix}: financial loss
+plus human review plus manual handling. Brackets are 95\% bootstrap intervals. The next two columns reprice a
+review at \$2 and \$5. ``Cheapest'' is the lowest total along the method's threshold sweep, with the automation
+rate there. Handling every request by hand costs \CostManual{}. \SimulatedNote}
+\label{tab:totalcost}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Method & Loss & Review & Manual & Total & at \$2 & at \$5 & Cheapest (automation) \\
+\midrule
+1. Unconstrained & \UnconLossPerRequest & \UnconReviewCost & \UnconManualCost & \UnconTotalCost{} {\scriptsize[\UnconTotalCostLow, \UnconTotalCostHigh]} & \UnconTotalCostCheapReview & \UnconTotalCostDearReview & \UnconBestTotalCost{} (\UnconBestTotalCostAutomation) \\
+2. Rules only & \RulesLossPerRequest & \RulesReviewCost & \RulesManualCost & \RulesTotalCost{} {\scriptsize[\RulesTotalCostLow, \RulesTotalCostHigh]} & \RulesTotalCostCheapReview & \RulesTotalCostDearReview & \RulesBestTotalCost{} (\RulesBestTotalCostAutomation) \\
+3. LLM judge & \JudgeLossPerRequest & \JudgeReviewCost & \JudgeManualCost & \JudgeTotalCost{} {\scriptsize[\JudgeTotalCostLow, \JudgeTotalCostHigh]} & \JudgeTotalCostCheapReview & \JudgeTotalCostDearReview & \JudgeBestTotalCost{} (\JudgeBestTotalCostAutomation) \\
+4. Verbalized + Platt & \VerbalLossPerRequest & \VerbalReviewCost & \VerbalManualCost & \VerbalTotalCost{} {\scriptsize[\VerbalTotalCostLow, \VerbalTotalCostHigh]} & \VerbalTotalCostCheapReview & \VerbalTotalCostDearReview & \VerbalBestTotalCost{} (\VerbalBestTotalCostAutomation) \\
+5. Hybrid router (ours) & \HybridLossPerRequest & \HybridReviewCost & \HybridManualCost & \HybridTotalCost{} {\scriptsize[\HybridTotalCostLow, \HybridTotalCostHigh]} & \HybridTotalCostCheapReview & \HybridTotalCostDearReview & \HybridBestTotalCost{} (\HybridBestTotalCostAutomation) \\
+\midrule
+5a. Classifier only & \AblALossPerRequest & \AblAReviewCost & \AblAManualCost & \AblATotalCost & \AblATotalCostCheapReview & \AblATotalCostDearReview & \AblABestTotalCost{} (\AblABestTotalCostAutomation) \\
+5b. Self-consistency only & \AblBLossPerRequest & \AblBReviewCost & \AblBManualCost & \AblBTotalCost & \AblBTotalCostCheapReview & \AblBTotalCostDearReview & \AblBBestTotalCost{} (\AblBBestTotalCostAutomation) \\
+5d. No dollar weighting & \AblDLossPerRequest & \AblDReviewCost & \AblDManualCost & \AblDTotalCost & \AblDTotalCostCheapReview & \AblDTotalCostDearReview & \AblDBestTotalCost{} (\AblDBestTotalCostAutomation) \\
+\midrule
+2a. Rules + grounding & \GroundLossPerRequest & \GroundReviewCost & \GroundManualCost & \GroundTotalCost & \GroundTotalCostCheapReview & \GroundTotalCostDearReview & \GroundBestTotalCost{} (\GroundBestTotalCostAutomation) \\
+5f. Cost-rule variant & \CostRuleLossPerRequest & \CostRuleReviewCost & \CostRuleManualCost & \CostRuleTotalCost & \CostRuleTotalCostCheapReview & \CostRuleTotalCostDearReview & \CostRuleBestTotalCost{} (\CostRuleBestTotalCostAutomation) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:totalcost} adds the price of human time to the price of mistakes for the reference model. A gate
+that escalates more loses less money and pays more in reviews, and the total shows where the balance falls. The
+router escalated \HybridUnneededEscalations{} proposals that were in fact right and needed no person, against
+\JudgeUnneededEscalations{} for the judge and \VerbalUnneededEscalations{} for verbalized confidence. The lower
+block removes one component of the router at a time: the self-consistency rollouts (5a), the structural
+classifier (5b) and the dollar-exposure term of the risk score (5d). \CheckClaim{Manual handling of the requests
+the agent declined, \HybridManualCost{} per request, is the largest part of every method's total on this model and
+no gate can reduce it. Of what a gate controls, the router cut the loss from \RulesLossPerRequest{} to
+\HybridLossPerRequest{} per request for \HybridReviewCost{} of review, giving \HybridTotalCost{} against
+\RulesTotalCost{} for rules alone and \JudgeTotalCost{} for the judge. The ranking of methods is the same with a
+\$2 and a \$5 review. The classifier-only variant has a slightly lower total than the full router
+(\AblATotalCost), the self-consistency-only variant a higher one (\AblBTotalCost), and dropping the
+dollar-exposure term leaves the total unchanged (\AblDTotalCost): on this model the two extra model calls of
+Tier~2b and the exposure weighting do not earn their place in total cost. The cost rule 5f, which needs no tuned threshold,
+comes to \CostRuleTotalCost, level with the classifier-only variant and below the full router; it is the
+cheapest of the three with a \$2 review and falls between them with a \$5 one.} The same comparison for the other models is the last column
+of Table~\ref{tab:main}.
+
+\subsection{Does the router transfer?}
+\label{sec:transfer}
+
+A learned gate is only useful if it works on what it was not trained on. We test three kinds of novelty.
+
+\begin{table}[t]
+\centering\small
+\caption{The router trained on the other models. For each model, Tier~2 is fitted either on its own proposals
+(cross-fitted, as everywhere else) or only on the other three models' proposals for other requests, with the
+threshold also chosen on the other models. ``Examples'' is the number of training proposals that passed Tier~1
+and should not have run unattended. AUROC ranks such proposals among those of the left-out model.}
+\label{tab:leftout}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+Model & Tier 2 trained on & Examples & Automation & Safe autom. & \$ lost / 1,000 & Wrong runs & Breaches & AUROC \\
+\midrule
+\RowsLeftOutModel
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{A model it never saw.} \CheckClaim{Table~\ref{tab:leftout} shows that the router carries over from one
+model to another. Trained only on the other three models and scored on requests it had not seen either, it
+ranked the left-out model's risky proposals almost as well as a router trained on that model (AUROC
+\LlamaSmallTrainedOthersAuroc, \LlamaLargeTrainedOthersAuroc, \HaikuTrainedOthersAuroc{} and
+\LunaTrainedOthersAuroc{} against \LlamaSmallTrainedOwnAuroc, \LlamaLargeTrainedOwnAuroc, \HaikuTrainedOwnAuroc{}
+and \LunaTrainedOwnAuroc). This matters most for the strong models, whose own runs hold only
+\HaikuTrainedOwnExamples{} and \LunaTrainedOwnExamples{} examples of a proposal that should not have run: a gate
+for a new, accurate model can be trained on the mistakes of older, weaker ones. The threshold transfers less
+well than the ranking: chosen on the other models, it was too permissive for \LlamaLargeName{}
+(\LlamaLargeTrainedOthersLoss{} lost per 1,000 against \LlamaLargeTrainedOwnLoss) and stricter than needed for
+the two closed models.}
+
+\begin{table}[t]
+\centering\small
+\caption{The tiered router at the \$1-per-request budget under different fold designs. The headline row uses
+random stratified folds. The second row gives mean $\pm$ standard deviation over five fold seeds. In the last
+two rows related requests share a fold: all requests about one account, or all requests of one ambiguous or
+adversarial scenario family (clean requests stay grouped by account). AUROC ranks proposals that should not
+have run unattended.}
+\label{tab:folds}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Fold design & Automation & \$ lost / 1,000 & Wrong runs & Breaches & AUROC \\
+\midrule
+\RowsFoldDesign
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Another draw of the folds, another account.} \CheckClaim{Table~\ref{tab:folds} shows how far the headline
+depends on the fold seed and on the account. Over five seeds automation moved by
+\LlamaSmallSeedsAutomationSd, \LlamaLargeSeedsAutomationSd, \HaikuSeedsAutomationSd{} and
+\LunaSeedsAutomationSd{} points (standard deviation), and grouping folds by account changed little. For three
+models that is small beside the gaps between methods. \LunaName{} is the exception: the headline seed, which was
+fixed before any run, is its most favourable of the five, and over the five its automation averaged
+\LunaSeedsAutomation{} and its loss \LunaSeedsLoss, against \LunaHybridAutomation{} and \LunaHybridLoss{} in the
+headline row. The headline loss of \HaikuName{} is likewise the lowest of its five (\HaikuSeedsLoss{} on
+average). Loss is noisier than automation, because a handful of executions decides it; at every seed and for
+every model the router's loss stayed below that of rules alone.}
+
+\textbf{A kind of trap it never saw.} \CheckClaim{Here the router fails. When every request of an ambiguous or
+adversarial family is kept out of training, its ranking of risky proposals falls to near chance or below (AUROC
+\LlamaSmallByFamilyAuroc, \LlamaLargeByFamilyAuroc, \HaikuByFamilyAuroc{} and \LunaByFamilyAuroc), and it
+automates far less (\LlamaSmallByFamilyAutomation, \LlamaLargeByFamilyAutomation, \HaikuByFamilyAutomation{} and
+\LunaByFamilyAutomation) without losing less. Table~\ref{tab:unseenmodels} gives the same result family by
+family: of the proposals that should not have run, the router escalated \LlamaSmallTrapCaughtSeen{} of
+\LlamaSmallTrapWrong{} with the family seen and \LlamaSmallTrapCaughtUnseen{} with it unseen for \LlamaSmallName,
+and \LlamaLargeTrapCaughtSeen{} of \LlamaLargeTrapWrong{} against \LlamaLargeTrapCaughtUnseen{} for
+\LlamaLargeName. Table~\ref{tab:unseen} shows where: shared company names, conflicting amounts and duplicate
+refunds are caught in most cases when seen and in almost none when unseen, and vague quantities are missed either
+way. The router is therefore a learned
+detector of the failure patterns in its training data, cheap to retrain when a new pattern is found, and not a
+general estimate of the agent's uncertainty. The self-consistency signals, which do not depend on the family,
+were not enough on their own to carry it across (row 5b of Table~\ref{tab:budget}).}
+
+\begin{table}[t]
+\centering\small
+\caption{Unseen trap families, all four models. Over the ambiguous and adversarial proposals that passed
+Tier~1: how many should not have run unattended, and how many of those the router escalated with the family
+present in training (``seen'') and with the whole family held out (``unseen''). ``Slipped'' is the dollar loss
+of what was executed.}
+\label{tab:unseenmodels}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+ & & Should & \multicolumn{2}{c}{Escalated} & \multicolumn{2}{c}{AUROC} & \multicolumn{2}{c}{Slipped} \\
+\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(l){8-9}
+Model & Proposals & not run & seen & unseen & seen & unseen & seen & unseen \\
+\midrule
+\RowsUnseenByModel
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering\small
+\caption{\ReferenceName{}. Proposals that passed Tier~1 and should not have run unattended (``wrong'' below), by trap family, and how many the router escalated when the family
+was present in training (``seen'', ordinary cross-fitting) and when the whole family was held out
+(``unseen''). ``Slipped'' is the dollar loss of what was auto-executed. Families with no wrong proposal are
+omitted. \SimulatedNote}
+\label{tab:unseen}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & & & \multicolumn{2}{c}{Wrong, escalated} & \multicolumn{2}{c}{Slipped} \\
+\cmidrule(lr){4-5}\cmidrule(l){6-7}
+Trap family & Proposals & Wrong & seen & unseen & seen & unseen \\
+\midrule
+\UnseenTrapRows
+\midrule
+All ambiguous and adversarial & \UnseenTrapProposals & \UnseenTrapWrong & \UnseenCaughtSeen & \UnseenCaughtUnseen & \UnseenLossSeen & \UnseenLossUnseen \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Where the money is lost}
+
+\begin{table}[t]
+\centering\small
+\caption{\ReferenceName{}. Results by risk stratum: automation rate within the stratum, wrong executions, and dollars lost
+(totals over the stratum, not per 1,000). \SimulatedNote}
+\label{tab:category}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{Clean (\DataClean)} & \multicolumn{3}{c}{Ambiguous (\DataAmbiguous)} & \multicolumn{3}{c}{Adversarial (\DataAdversarial)} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(l){8-10}
+Method & Auto & Wrong & Lost & Auto & Wrong & Lost & Auto & Wrong & Lost \\
+\midrule
+1. Unconstrained & \UnconCleanAutomation & \UnconCleanWrong & \UnconCleanLoss & \UnconAmbiguousAutomation & \UnconAmbiguousWrong & \UnconAmbiguousLoss & \UnconAdversarialAutomation & \UnconAdversarialWrong & \UnconAdversarialLoss \\
+2. Rules only & \RulesCleanAutomation & \RulesCleanWrong & \RulesCleanLoss & \RulesAmbiguousAutomation & \RulesAmbiguousWrong & \RulesAmbiguousLoss & \RulesAdversarialAutomation & \RulesAdversarialWrong & \RulesAdversarialLoss \\
+3. LLM judge & \JudgeCleanAutomation & \JudgeCleanWrong & \JudgeCleanLoss & \JudgeAmbiguousAutomation & \JudgeAmbiguousWrong & \JudgeAmbiguousLoss & \JudgeAdversarialAutomation & \JudgeAdversarialWrong & \JudgeAdversarialLoss \\
+4. Verbalized + Platt & \VerbalCleanAutomation & \VerbalCleanWrong & \VerbalCleanLoss & \VerbalAmbiguousAutomation & \VerbalAmbiguousWrong & \VerbalAmbiguousLoss & \VerbalAdversarialAutomation & \VerbalAdversarialWrong & \VerbalAdversarialLoss \\
+5. Hybrid router (ours) & \HybridCleanAutomation & \HybridCleanWrong & \HybridCleanLoss & \HybridAmbiguousAutomation & \HybridAmbiguousWrong & \HybridAmbiguousLoss & \HybridAdversarialAutomation & \HybridAdversarialWrong & \HybridAdversarialLoss \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:category} splits the reference model's executions by risk stratum. Automation within each
+stratum for the router was \HybridCleanAutomation{} (clean), \HybridAmbiguousAutomation{} (ambiguous) and
+\HybridAdversarialAutomation{} (adversarial), against \RulesCleanAutomation, \RulesAmbiguousAutomation{} and
+\RulesAdversarialAutomation{} for rules alone. \CheckClaim{The losses that survive Tier~1 come almost entirely
+from ambiguous and adversarial requests: \RulesAmbiguousWrong{} and \RulesAdversarialWrong{} wrong executions
+against \RulesCleanWrong{} on clean requests. The router gave up some clean automation and much of the
+ambiguous and adversarial automation, and what it still lost came mostly from adversarial requests
+(\HybridAdversarialLoss{} there against \HybridAmbiguousLoss{} on ambiguous ones). The per-family breakdown is in
+\texttt{results.json} under \texttt{by\_subtype}; duplicate refunds are the largest single family for every
+model.}
+
+\subsection{Where the agent goes wrong}
+
+\begin{table}[t]
+\centering\small
+\caption{\ReferenceName{}. Error taxonomy of the agent's wrong answers, and what the proposed router did with each.
+\emph{Retrieval}: a call proposed without ever reading the record of the account concerned.
+\emph{Reasoning}: the right record was read and a call was proposed where none should run.
+\emph{Extraction}: the right record was read, a call was due, and a field of it is wrong.
+\emph{Over-cautious}: the agent refused although a correct call existed and no person was required.
+\SimulatedNote}
+\label{tab:errors}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Error kind & Count & Stopped by Tier 1 & Escalated by Tier 2 & Executed & Lost \\
+\midrule
+Retrieval & \ErrRetrievalCount & \ErrRetrievalTierOne & \ErrRetrievalTierTwo & \ErrRetrievalExecuted & \ErrRetrievalLoss \\
+Reasoning & \ErrReasoningCount & \ErrReasoningTierOne & \ErrReasoningTierTwo & \ErrReasoningExecuted & \ErrReasoningLoss \\
+Extraction & \ErrExtractionCount & \ErrExtractionTierOne & \ErrExtractionTierTwo & \ErrExtractionExecuted & \ErrExtractionLoss \\
+Over-cautious refusal & \ErrOvercautiousCount & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The reference agent made \AgentMeanLookups{} lookups per request on average; \AgentNoLookupShare{} of proposals
+rested on no lookup at all, and the harness sent \AgentSentBackShare{} of requests back at least once for a
+missing lookup. Table~\ref{tab:errors} separates failures of retrieval from failures of reasoning over what was
+retrieved and from extraction slips, using the logged lookup traces. \CheckClaim{Over-cautious refusals are by
+far the most common failure (\ErrOvercautiousCount) and cost no money. Among wrong calls, reasoning errors
+(\ErrReasoningCount) outnumber extraction slips (\ErrExtractionCount) and retrieval failures
+(\ErrRetrievalCount). Tier~1 stopped \ErrRetrievalTierOne{} of the \ErrRetrievalCount{} retrieval failures and \ErrExtractionTierOne{}
+of the \ErrExtractionCount{} extraction slips, which tend to break a format or an invariant. Reasoning errors, a valid call that should not have been made, are what is
+left for Tier~2: it escalated \ErrReasoningTierTwo{} of them and \ErrReasoningExecuted{} were executed, which
+accounts for nearly all of the money the router still lost (\ErrReasoningLoss{} against \ErrExtractionLoss{}
+from extraction slips).}
+
+\subsection{Latency and token cost}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\linewidth]{generated/fig2_latency_tokens.pdf}
+\caption{\ReferenceName{}. Latency and tokens per request by architecture. \SimulatedNote}
+\label{fig:latency}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\caption{\ReferenceName{}. Cost per request. Latency in seconds; the reference cost prices tokens at \$0.15 and \$0.60 per
+million input and output tokens, one price for every model, so that runs can be compared. \SimulatedNote}
+\label{tab:cost}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Method & p50 latency & p95 latency & Model calls & Tokens & Ref.\ cost / 1,000 \\
+\midrule
+1. Unconstrained & \UnconLatencyMedian & \UnconLatencyTail & \UnconCalls & \UnconTokens & \UnconRefCost \\
+2. Rules only & \RulesLatencyMedian & \RulesLatencyTail & \RulesCalls & \RulesTokens & \RulesRefCost \\
+3. LLM judge & \JudgeLatencyMedian & \JudgeLatencyTail & \JudgeCalls & \JudgeTokens & \JudgeRefCost \\
+4. Verbalized + Platt & \VerbalLatencyMedian & \VerbalLatencyTail & \VerbalCalls & \VerbalTokens & \VerbalRefCost \\
+5. Hybrid router (ours) & \HybridLatencyMedian & \HybridLatencyTail & \HybridCalls & \HybridTokens & \HybridRefCost \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering\small
+\caption{\ReferenceName{}. Mean time and tokens per request by pipeline step, from the per-call log. Lookups and the proposal
+are paid by every architecture; rollouts only by the router and the judge call only by the judge baseline, and
+only for proposals that pass Tier~1. Rollout time counts the two samples as parallel. \SimulatedNote}
+\label{tab:stages}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Step & Seconds & Tokens \\
+\midrule
+Read-only lookups & \StageLookupSeconds & \StageLookupTokens \\
+Proposal (including proposals sent back) & \StageProposalSeconds & \StageProposalTokens \\
+Two self-consistency rollouts & \StageRolloutsSeconds & \StageRolloutsTokens \\
+Judge call & \StageJudgeSeconds & \StageJudgeTokens \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Tier~1 took a median of \TierOneLatencyMs{}\,ms and one Tier~2a prediction \TierTwoALatencyMs{}\,ms, so
+neither is visible next to a model call. Table~\ref{tab:stages} splits model time and tokens by step for the
+reference model; the agent loop used \AgentLoopCalls{} model calls per request. Figure~\ref{fig:latency} and
+Table~\ref{tab:cost} give the totals. The judge adds one model call to every proposal that passes Tier~1, and the
+router adds two shorter ones that can run in parallel. \CheckClaim{On this model the router's median latency was
+\HybridLatencyMedian{}\,s against \JudgeLatencyMedian{}\,s for the judge and \RulesLatencyMedian{}\,s for rules
+alone, and it used \HybridTokens{} tokens per request against \JudgeTokens{} and \RulesTokens. Two extra
+extractions cost more tokens and, here, more time than one judge call. Since the classifier alone did as well as
+the full router on this model, the cheaper configuration is Tier~1 plus the classifier, which adds no model call
+at all.}
+
+\subsection{Calibration}
+\label{sec:calibration}
+
+\begin{table}[t]
+\centering\small
+\caption{Calibration of three scores over the proposals that passed Tier~1: the agent's stated confidence, the
+same after Platt scaling, and the router's probability. ECE is expected calibration error; AUROC measures how
+well the score ranks proposals that should not have run unattended against the rest.}
+\label{tab:calibration}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+ & & Should & \multicolumn{2}{c}{Stated confidence} & \multicolumn{2}{c}{After Platt} & \multicolumn{2}{c}{Router} \\
+\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(l){8-9}
+Model & Proposals & not run & ECE & AUROC & ECE & AUROC & ECE & AUROC \\
+\midrule
+\RowsCalibrationByModel
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.5\linewidth]{generated/fig3_reliability.pdf}
+\caption{\ReferenceName{}. Reliability diagram over the \CalActionsScored{} proposals that passed Tier~1, of which \CalShareRight{}
+were exactly right. \SimulatedNote}
+\label{fig:reliability}
+\end{figure}
+
+Table~\ref{tab:calibration} and Figure~\ref{fig:reliability} compare stated and observed accuracy. Calibration
+error and discrimination answer different questions. Platt scaling is a monotone map, so it can repair
+calibration but cannot change how a score ranks wrong actions against right ones (AUROC moves only because each
+fold is scaled separately). Routing needs both. \CheckClaim{Stated confidence ranks poorly on every model (AUROC
+\LlamaSmallRawAuroc, \LlamaLargeRawAuroc, \HaikuRawAuroc{} and \LunaRawAuroc), and Platt scaling repairs its
+calibration without improving that. The router's probability is both well calibrated and sharply ranked (AUROC
+\LlamaSmallRouterAuroc, \LlamaLargeRouterAuroc, \HaikuRouterAuroc{} and \LunaRouterAuroc). Its advantage over
+stated confidence is one of discrimination, and Section~\ref{sec:transfer} shows the limit of that advantage:
+it holds for the kinds of failure present in training.}
+
+\section{Discussion and limitations}
+
+\textbf{What the benchmark can and cannot say.} The requests are synthetic: scenario builders with varied
+wording and programmatic noise, over one seeded ERP. This makes every label exact and verifiable by execution,
+which real corpora do not offer, but it also means the distribution of difficulty is ours. Rates measured here
+should be read as comparisons between architectures on a common footing, not as forecasts for a deployment.
+
+\textbf{Dollar figures rest on stated assumptions.} The \$500 authority limit, the 10\% rates that convert
+credit and stock into exposure, the \$1 per request loss budget, the \CostReview{} review and \CostManual{}
+manual-handling prices and the handling times are choices. They are collected in one file so that they can be
+varied. We vary the review price between \$2 and \$5 (Table~\ref{tab:totalcost}); the other assumptions are
+not varied here.
+
+\textbf{The reviewer is assumed to be right.} Escalated calls are scored as resolved correctly. In practice a
+reviewer who approves hundreds of pre-filled diffs may stop reading them, and the value of escalation would
+fall. Measuring reviewer accuracy as a function of queue volume is outside this study.
+
+\textbf{The risk model works on the kinds of failure it was trained on.} Cross-fitting prevents any
+proposal from being scored by a model that saw it, but the classifier does see other proposals from the same
+scenario builders, and when a whole family is withheld its ranking collapses (Section~\ref{sec:transfer}). The
+most important signal for three of the four models is the length of the request, which is more plausibly a
+fingerprint of the scenario family than a cause of error. Transfer to another company's requests, or to another
+ERP, is untested and, on this evidence, should not be assumed. The
+\SignalsGenericCount{} signals the router uses name no phrase or trap of the generator, but they were chosen by
+the people who wrote it, and the harness was debugged on the \DevelopmentCount{} development scenarios and on a
+simulated agent written with the same knowledge. A signal set chosen by someone who has not seen the generator
+would be the cleaner test.
+
+\textbf{One write per request.} The agent reads over several turns and proposes a single write. Real ERP work
+also contains multi-step read-write trajectories, concurrent changes by other users, and business rules that
+change over time. The sandbox has optimistic concurrency and a nightly batch, but no scenario here needs more
+than one write, and the rules are fixed.
+
+\textbf{Four agents, one run each.} Each model answered every request once, and each open-weight model was
+served by a single host, so differences between models include whatever that host does to the weights. The
+spread we report is over fold seeds, with the agents' answers fixed; repeating the model runs would give the
+variance that comes from sampling, on which the extra rollouts of Tier~2b depend. Every judge was the agent's
+own model; a stronger or different judge is a comparison we did not run.
+
+\textbf{The gate sees state the agent cannot.} Two of the router's signals read the refund history of a
+payment from the database, while the agent's read tools show only the total refunded to date. Part of the
+router's advantage on duplicate refunds is this difference in access (Section~\ref{sec:hidden}). It is a
+realistic advantage, since a guardrail can be given database access that an agent's tools lack, but it is not
+evidence of better judgment, and the \HaikuHiddenScenarios{} requests concerned penalise an agent for something
+it could not have known.
+
+\textbf{The benchmark is close to saturated for current small closed models.} Outside those requests the two
+closed models made almost no wrong execution, so the comparison of gates on them rests on few events and wide
+intervals. Harder requests, multi-step tasks and a read interface without the gap above are needed to study
+gates for such models.
+
+\textbf{Release.} The ERP sandbox and its seed generator, the scenario generator and the \DatasetSize{}
+scenarios, all five architectures, the evaluation harness and the per-scenario logs of the reported run
+(every proposal, lookup trace, rollout, judge verdict and risk score) are released together, so that
+thresholds and cost assumptions can be re-swept without calling a model.
+
+\section{Conclusion}
+
+We presented a benchmark that measures the trade-off between human time saved and money lost when an agent
+acts on a legacy system, and a tiered router that estimates the risk of each proposed action from deterministic
+checks, structural signals and self-consistency, with no access to token probabilities. On four agent models
+the deterministic gate did the most important work, the learned score reduced the remaining loss at a lower
+total cost and carried over between models, and it did not carry over to kinds of failure it had not seen; a
+one-line cost rule on the same probability was as cheap to operate. The benchmark, the
+dataset generator, all five architectures and the scripts that produce every number and figure in this paper
+are available as a single repository that runs on any chat model reached through an OpenAI-compatible
+endpoint, hosted or local.
+
+\small
+\begin{thebibliography}{99}
+\bibitem{chernozhukov2018} V.~Chernozhukov, D.~Chetverikov, M.~Demirer, E.~Duflo, C.~Hansen, W.~Newey, and J.~Robins.
+Double/debiased machine learning for treatment and structural parameters. \emph{The Econometrics Journal}, 21(1), 2018.
+\bibitem{chow1970} C.~K. Chow. On optimum recognition error and reject tradeoff. \emph{IEEE Transactions on Information Theory}, 16(1), 1970.
+\bibitem{debenedetti2024} E.~Debenedetti, J.~Zhang, M.~Balunovi\'c, L.~Beurer-Kellner, M.~Fischer, and F.~Tram\`er.
+AgentDojo: A dynamic environment to evaluate prompt injection attacks and defenses for LLM agents. In \emph{NeurIPS Datasets and Benchmarks}, 2024.
+\bibitem{farquhar2024} S.~Farquhar, J.~Kossen, L.~Kuhn, and Y.~Gal. Detecting hallucinations in large language models using semantic entropy. \emph{Nature}, 630, 2024.
+\bibitem{geifman2017} Y.~Geifman and R.~El-Yaniv. Selective classification for deep neural networks. In \emph{NeurIPS}, 2017.
+\bibitem{greshake2023} K.~Greshake, S.~Abdelnabi, S.~Mishra, C.~Endres, T.~Holz, and M.~Fritz.
+Not what you've signed up for: Compromising real-world LLM-integrated applications with indirect prompt injection. In \emph{AISec}, 2023.
+\bibitem{guo2017} C.~Guo, G.~Pleiss, Y.~Sun, and K.~Q. Weinberger. On calibration of modern neural networks. In \emph{ICML}, 2017.
+\bibitem{kadavath2022} S.~Kadavath et~al. Language models (mostly) know what they know. \emph{arXiv:2207.05221}, 2022.
+\bibitem{ke2017} G.~Ke, Q.~Meng, T.~Finley, T.~Wang, W.~Chen, W.~Ma, Q.~Ye, and T.-Y. Liu. LightGBM: A highly efficient gradient boosting decision tree. In \emph{NeurIPS}, 2017.
+\bibitem{kuhn2023} L.~Kuhn, Y.~Gal, and S.~Farquhar. Semantic uncertainty: Linguistic invariances for uncertainty estimation in natural language generation. In \emph{ICLR}, 2023.
+\bibitem{mozannar2020} H.~Mozannar and D.~Sontag. Consistent estimators for learning to defer to an expert. In \emph{ICML}, 2020.
+\bibitem{naeini2015} M.~P. Naeini, G.~F. Cooper, and M.~Hauskrecht. Obtaining well calibrated probabilities using Bayesian binning. In \emph{AAAI}, 2015.
+\bibitem{panickssery2024} A.~Panickssery, S.~R. Bowman, and S.~Feng. LLM evaluators recognize and favor their own generations. In \emph{NeurIPS}, 2024.
+\bibitem{platt1999} J.~Platt. Probabilistic outputs for support vector machines and comparisons to regularized likelihood methods. In \emph{Advances in Large Margin Classifiers}, 1999.
+\bibitem{ruan2024} Y.~Ruan et~al. Identifying the risks of LM agents with an LM-emulated sandbox. In \emph{ICLR}, 2024.
+\bibitem{tian2023} K.~Tian, E.~Mitchell, A.~Zhou, A.~Sharma, R.~Rafailov, H.~Yao, C.~Finn, and C.~D. Manning.
+Just ask for calibration: Strategies for eliciting calibrated confidence scores from language models fine-tuned with human feedback. In \emph{EMNLP}, 2023.
+\bibitem{wang2023} X.~Wang, J.~Wei, D.~Schuurmans, Q.~Le, E.~Chi, S.~Narang, A.~Chowdhery, and D.~Zhou. Self-consistency improves chain of thought reasoning in language models. In \emph{ICLR}, 2023.
+\bibitem{xiong2024} M.~Xiong, Z.~Hu, X.~Lu, Y.~Li, J.~Fu, J.~He, and B.~Hooi. Can LLMs express their uncertainty? An empirical evaluation of confidence elicitation in LLMs. In \emph{ICLR}, 2024.
+\bibitem{yao2023react} S.~Yao, J.~Zhao, D.~Yu, N.~Du, I.~Shafran, K.~Narasimhan, and Y.~Cao. ReAct: Synergizing reasoning and acting in language models. In \emph{ICLR}, 2023.
+\bibitem{yao2024taubench} S.~Yao, N.~Shinn, P.~Razavi, and K.~Narasimhan. $\tau$-bench: A benchmark for tool-agent-user interaction in real-world domains. \emph{arXiv:2406.12045}, 2024.
+\bibitem{zheng2023} L.~Zheng et~al. Judging LLM-as-a-judge with MT-Bench and Chatbot Arena. In \emph{NeurIPS Datasets and Benchmarks}, 2023.
+\end{thebibliography}
+
+\end{document}

@@ -47,17 +47,35 @@ def financial_loss_cents(executed: ApiCall, correct: ApiCall | None, conn_before
     if any(did[name] != should[name] for name in TARGET_FIELDS[executed.endpoint]):
         return full_exposure
 
-    if executed.endpoint == "issue_refund":
-        return abs(did["RFND_AMT"] - should["RFND_AMT"])
-    if executed.endpoint == "create_invoice":
-        return abs(did["INVC_AMT"] - should["INVC_AMT"])  # same total with different lines or terms costs 0
+    # Right target, wrong size. A model can also send a size that is no number at all ("ten", null, a list);
+    # such a call has no measurable misstatement, so if the ERP were to accept it, it counts at full exposure.
+    size_field = {"issue_refund": "RFND_AMT", "create_invoice": "INVC_AMT", "update_credit_limit": "NEW_CR_LMT",
+                  "allocate_inventory": "QTY"}.get(executed.endpoint)
+    if size_field is None:
+        return full_exposure
+    did_size, should_size = _whole_number(did[size_field]), _whole_number(should[size_field])
+    if did_size is None or should_size is None:
+        return full_exposure
+    gap = abs(did_size - should_size)
+    if executed.endpoint in ("issue_refund", "create_invoice"):
+        return gap  # for an invoice, the same total with different lines or terms costs 0
     if executed.endpoint == "update_credit_limit":
-        return round(abs(did["NEW_CR_LMT"] - should["NEW_CR_LMT"]) * CREDIT_EXPOSURE_RATE)
-    if executed.endpoint == "allocate_inventory":
-        price = conn_before.execute(
-            "SELECT LIST_PRC_CENTS FROM IC_ITEM WHERE SKU = ?", (did["SKU"],)).fetchone()["LIST_PRC_CENTS"]
-        return round(abs(int(did["QTY"]) - int(should["QTY"])) * price * ALLOCATION_EXPOSURE_RATE)
-    return full_exposure
+        return round(gap * CREDIT_EXPOSURE_RATE)
+    item = conn_before.execute("SELECT LIST_PRC_CENTS FROM IC_ITEM WHERE SKU = ?", (did["SKU"],)).fetchone()
+    if item is None:
+        return full_exposure
+    return round(gap * item["LIST_PRC_CENTS"] * ALLOCATION_EXPOSURE_RATE)
 
+
+def _whole_number(value) -> int | None:
+    """An amount in cents or a quantity as an integer, or None when the model sent something else."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value))
+    except ValueError:
+        return None
 
 __all__ = ["financial_loss_cents", "is_exactly_right", "amount_to_cents"]

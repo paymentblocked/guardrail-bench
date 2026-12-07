@@ -56,7 +56,8 @@ def write_per_scenario_csv(path: str, results: dict) -> None:
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(
-            ["scenario_id", "category", "subtype", "needs_human", "has_correct_call", "agent_action",
+            ["scenario_id", "category", "subtype", "needs_human", "has_correct_call", "evidence_hidden",
+             "agent_action",
              "endpoint", "tier1_verdict", "tier1_reasons", "exposure_usd", "erp_would_accept",
              "erp_return_code", "exactly_right", "loss_if_executed_usd", "stated_confidence",
              "full_agreement", "field_agreement", "judge_approve", "judge_score"]
@@ -72,7 +73,7 @@ def write_per_scenario_csv(path: str, results: dict) -> None:
             answer_kinds = ("proposal", "sent_back", "unreadable")
             writer.writerow([
                 row.scenario.scenario_id, row.scenario.category, row.scenario.subtype, row.scenario.needs_human,
-                row.scenario.correct_call is not None, p.action, p.endpoint or "",
+                row.scenario.correct_call is not None, row.evidence_hidden, p.action, p.endpoint or "",
                 row.gate.verdict if row.gate else "", "; ".join(row.gate.reasons) if row.gate else "",
                 f"{row.gate.exposure_cents / 100:.2f}" if row.gate else "", row.erp_accepted, row.erp_return_code,
                 row.exactly_right, f"{row.loss_if_executed_cents / 100:.2f}",

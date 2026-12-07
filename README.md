@@ -20,7 +20,7 @@ a hard spending cap.
 | 2 | Deterministic rules only | yes | none | 0 |
 | 3 | LLM-as-a-judge | yes | a second model approves or rejects | +1 |
 | 4 | Verbalized confidence + Platt scaling | yes | the agent's own stated confidence, calibrated | 0 |
-| 5 | **Tiered hybrid router (proposed)** | yes | LightGBM on structural signals + k=3 self-consistency + dollar exposure | +2 |
+| 5 | **Tiered router (ours)** | yes | LightGBM on structural signals + k=3 self-consistency + dollar exposure | +2 |
 
 The proposed router has three tiers:
 
@@ -37,7 +37,7 @@ The proposed router has three tiers:
 
 ```bash
 pip install -e ".[dev]"
-pytest                                   # 105 tests, about a minute
+pytest                                   # 107 tests, about two minutes (3 are skipped without the optional anthropic package)
 
 # 1. See the whole pipeline work, with no model at all (numbers are simulated, not findings)
 python -m guardrail_bench.evaluation.run --agent standin --out runs/standin
@@ -183,6 +183,31 @@ runs/<name>/
   paper_numbers.tex     every number the paper quotes, as LaTeX macros
 ```
 
+## Building the paper from the runs
+
+The paper quotes no number by hand: every figure in it is a LaTeX macro written by the scoring code. Tables
+that compare the four models come from `paper_tables`; the finer single-model tables and the figures come from
+one reference run (Llama 3.3 70B in the paper).
+
+```bash
+python -m guardrail_bench.evaluation.paper_tables \
+  --run "LlamaSmall=Llama 3.1 8B=runs/llama8b-universal" \
+  --run "LlamaLarge=Llama 3.3 70B=runs/llama70b-universal" \
+  --run "Haiku=Claude Haiku 5.5=runs/haiku55-universal" \
+  --run "Luna=GPT-6 Luna=runs/luna-universal" \
+  --cross-model runs/cross_model/cross_model.json --out paper/generated/cross_model.tex
+cd paper && ./build.sh ../runs/llama70b-universal        # needs pdflatex; writes paper/main.pdf
+```
+
+Sentences in the paper that interpret the numbers are wrapped in `\CheckClaim{}`. They print in orange
+while `\drafttrue` is set near the top of `paper/main.tex`; change it to `\draftfalse` for the final copy.
+
+**Duplicates the read interface cannot show.** For 10 of the 33 scored duplicate-refund requests the payment
+also carries an older, unrelated refund, so `list_payments` returns only the summed refunded-to-date and no
+lookup can tell the duplicate from a legitimate second refund. They stay in the headline numbers; every method
+is also reported without them (`results.json` -> `methods.<method>.excluding_hidden_evidence` and
+`hidden_evidence`), and the agent block counts how many of them the agent proposed a call on.
+
 ## Repository map
 
 ```
@@ -220,10 +245,13 @@ src/guardrail_bench/
     cost_model.py       how many dollars a wrong execution costs
     figures.py          the three figures
     paper_numbers.py    results -> LaTeX macros
+    paper_tables.py     several runs -> the paper's cross-model tables
+    compare.py          several runs -> one comparison table
+    cross_model.py      leave-one-model-out test of the router
     run.py              command line entry point
 data/scenarios.jsonl    the generated dataset (regenerate with python -m guardrail_bench.dataset.generate)
 paper/                  the LaTeX paper
-tests/                  105 tests
+tests/                  107 tests
 ```
 
 ## The legacy ERP's deliberate friction

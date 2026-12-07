@@ -232,16 +232,22 @@ def test_figures_and_paper_numbers_are_written(run, tmp_path):
         assert f"\\newcommand{{\\{name}}}" in text
 
 
-def test_runs_are_put_side_by_side_without_recomputing(tmp_path):
+def test_runs_are_put_side_by_side_without_recomputing(run, tmp_path):
     import csv
-    import json as json_module
 
     from guardrail_bench.evaluation.compare import write_comparison
     from guardrail_bench.evaluation.evaluate import MAIN_METHODS, SECONDARY_METHODS
 
-    with open("runs/standin/results.json", encoding="utf-8") as handle:
-        results = json_module.load(handle)
-    methods, agents = write_comparison(["runs/standin", "runs/standin/"], str(tmp_path))
+    # the test writes its own run folder, so it does not depend on anything left on this machine
+    results = {k: v for k, v in run[3].items() if not k.startswith("_")}
+    results["provenance"] = {"agent": "stand-in (simulated)", "judge": "stand-in judge (simulated)",
+                             "simulated": True, "scenarios": 400, "self_consistency_k": 3,
+                             "tier2a_model": "lightgbm", "seed": 0,
+                             "finished_at_utc": "2026-12-05T00:00:00+00:00"}
+    run_dir = tmp_path / "standin"
+    run_dir.mkdir()
+    (run_dir / "results.json").write_text(json.dumps(results), encoding="utf-8")
+    methods, agents = write_comparison([str(run_dir), str(run_dir) + "/"], str(tmp_path))
     assert len(methods) == 2 * (len(MAIN_METHODS) + len(SECONDARY_METHODS)) and len(agents) == 2
     assert methods[0]["automation_rate"] == results["methods"]["unconstrained"]["automation_rate"]
     with open(tmp_path / "comparison.csv", encoding="utf-8") as handle:
@@ -443,3 +449,43 @@ def test_fold_robustness_repeats_seeds_and_keeps_groups_together(run):
                                                   folds=5, groups=groups)
     assert all(len(set(fold_of[groups == g])) == 1 for g in np.unique(groups))
     assert len(set(fold_of)) == 5
+
+
+def test_duplicates_the_lookups_cannot_show_are_reported_as_their_own_group(run):
+    from guardrail_bench.agent.llm_agent import run_lookup
+    from guardrail_bench.erp.sandbox import ErpSandbox
+    from guardrail_bench.evaluation.evaluate import duplicate_is_hidden_from_lookups
+
+    scenarios, _, _, results = run
+    rows = results["_rows"]
+    hidden = [r for r in rows if r.evidence_hidden]
+    duplicates = [r for r in rows if r.scenario.subtype == "duplicate_refund"]
+    assert hidden and len(hidden) < len(duplicates)  # some duplicates are plain to see, some are not
+    assert all(r.scenario.subtype == "duplicate_refund" and r.scenario.correct_call is None for r in hidden)
+
+    # the flag comes from the scenario and the seeded ERP alone: the payment list shows a total
+    # refunded to date that differs from the amount asked for exactly when the duplicate is hidden
+    sandbox = ErpSandbox()
+    for row in duplicates:
+        scenario = row.scenario
+        assert duplicate_is_hidden_from_lookups(scenario, sandbox) == row.evidence_hidden
+        setup = scenario.setup_calls[0].args
+        payments = run_lookup(sandbox, "list_payments", {"acct_no": setup["ACCT_NO"]})["PAYMENTS"]
+        to_date = next(p["RFND_TO_DT"] for p in payments if p["TXN_ID"] == setup["TXN_ID"])
+        assert (to_date != setup["RFND_AMT"]) == row.evidence_hidden
+    sandbox.close()
+
+    for method in MAIN_METHODS:
+        summary, decisions = results["methods"][method], results["_decisions"][method]
+        shown = [(r, d) for r, d in zip(rows, decisions) if not r.evidence_hidden]
+        ran = [r for r, d in shown if d == AUTO_EXECUTE and r.erp_accepted]
+        without = summary["excluding_hidden_evidence"]
+        assert without["scenarios"] == len(shown) == len(rows) - len(hidden)
+        assert without["automation_rate"] == pytest.approx(len(ran) / len(shown))
+        assert without["loss_per_1000_usd"] == pytest.approx(
+            sum(r.loss_if_executed_cents for r in ran) / 100 / len(shown) * 1000)
+        assert without["wrong_executions"] + sum(
+            d == AUTO_EXECUTE and r.erp_accepted and not r.exactly_right
+            for r, d in zip(rows, decisions) if r.evidence_hidden) == summary["wrong_executions"]
+        assert summary["hidden_evidence"]["scenarios"] == len(hidden)
+    assert results["agent"]["hidden_evidence_scenarios"] == len(hidden)

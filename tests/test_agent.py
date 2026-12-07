@@ -292,6 +292,7 @@ def _fake_claude_client(seen_requests: list, reply_text: str = '{"final": {"acti
 
 
 def test_claude_client_sends_system_prompt_separately_and_no_temperature():
+    pytest.importorskip("anthropic")  # optional: only needed for --agent claude
     from guardrail_bench.llm.claude_client import ClaudeChatModel, SpendMeter
 
     seen: list = []
@@ -309,6 +310,7 @@ def test_claude_client_sends_system_prompt_separately_and_no_temperature():
 
 
 def test_claude_spend_meter_prices_calls_and_stops_at_the_cap():
+    pytest.importorskip("anthropic")  # optional: only needed for --agent claude
     from guardrail_bench.llm.claude_client import ClaudeChatModel, SpendLimitReached, SpendMeter, call_cost_usd
 
     # 200 fresh input + 1,000 cached input at a tenth of the price + 40 output, on Haiku 5.5
@@ -327,6 +329,7 @@ def test_claude_spend_meter_prices_calls_and_stops_at_the_cap():
 
 
 def test_claude_client_refuses_a_model_with_no_price_on_file():
+    pytest.importorskip("anthropic")  # optional: only needed for --agent claude
     from guardrail_bench.llm.claude_client import ClaudeChatModel, SpendMeter
 
     with pytest.raises(ValueError):
